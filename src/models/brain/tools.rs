@@ -33,19 +33,31 @@ impl FinishOnSuccess {
 }
 
 pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
-    let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
+    // Two decimals are 51 pixels apart on a 5120-pixel display.
+    let (maximum, scale) = if motor == super::MotorMode::Direct {
+        (
+            1000,
+            "Position from the top left to the bottom right of the screen. Use integers in [0,1000] on both axes, or fractions in [0,1] with at least 3 decimals. Never use pixels or 2-decimal fractions.",
+        )
+    } else {
+        (
+            1,
+            "Fraction of the screen from top left (0,0) to bottom right (1,1). Use [0,1] on each axis with at least 3 decimals, never pixels.",
+        )
+    };
+    let coordinate = json!({"type":"number", "minimum":0, "maximum":maximum});
     let point = json!({
         "type":"object",
-        "description":"Fraction of the screen from top left (0,0) to bottom right (1,1). Use [0,1] on each axis, never pixels or [0,1000].",
+        "description":scale,
         "properties":{"x":coordinate,"y":coordinate},"required":["x","y"]
     });
     let string = json!({"type":"string"});
     let guidance = match motor {
         super::MotorMode::Grounded => {
-            r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). A grounding model locates the target. Use query only, never coordinates."#
+            r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). Only when several visible apps share that label, add the app, e.g. Save in Notepad. A grounding model locates the target. Use query only, never coordinates."#
         }
         super::MotorMode::Direct => {
-            r#"Use {"point":{"x":0.75,"y":0.2}} with normalized screen coordinates for a clearly visible target. Text grounding is unavailable."#
+            r#"Use {"point":{"x":743,"y":371}} in [0,1000] or {"point":{"x":0.743,"y":0.371}} with normalized screen coordinates for a clearly visible target. Text grounding is unavailable."#
         }
         super::MotorMode::Unspecified => {
             r#"Choose exactly one. Prefer {"point":{"x":0.75,"y":0.2}} for visible controls. Use {"query":"button label"} only with a grounding model."#
@@ -602,10 +614,18 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
             .as_f64()
             .ok_or_else(|| invalid(format!("{field}.{key} must be a number in [0,1]")))
     };
-    Ok(NormPoint {
-        x: axis("x")?,
-        y: axis("y")?,
-    })
+    let (x, y) = (axis("x")?, axis("y")?);
+    // Gemini grounds natively on an integer 0..=1000 grid, whatever the schema
+    // says. A value just above the fractional range or a mix of both scales is
+    // still an error. Only the extreme top left corner of the grid is ambiguous.
+    let grid = |v: f64| (0.0..=1000.0).contains(&v) && (v.fract() == 0. || v >= 2.);
+    if grid(x) && grid(y) && x.max(y) >= 10. {
+        return Ok(NormPoint {
+            x: x / 1000.,
+            y: y / 1000.,
+        });
+    }
+    Ok(NormPoint { x, y })
 }
 
 fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
@@ -722,7 +742,10 @@ fn normalize_action_targets(
     };
     for &field in fields {
         if let Some(raw) = args.get_mut(field)
-            && (is_flat_point(raw) || (allow_strings && raw.is_string()))
+            && (is_flat_point(raw)
+                || (raw.as_object().is_some_and(|fields| fields.len() == 1)
+                    && is_flat_point(&raw["point"]))
+                || (allow_strings && raw.is_string()))
         {
             *raw = json!(target(raw, field)?);
         }
@@ -925,6 +948,57 @@ mod tests {
             );
             assert!(gateway_update(MotorMode::Direct, raw).is_ok());
         }
+    }
+
+    #[test]
+    fn native_grid_coordinates_are_scaled_without_accepting_other_units() {
+        let click = |x: Value, y: Value| {
+            update("click", json!({"target":{"point":{"x":x,"y":y}}})).map(|update| match update {
+                Update::Ready(Action::Click {
+                    target: Target::Point(p),
+                    ..
+                }) => (p.x, p.y),
+                other => panic!("{other:?}"),
+            })
+        };
+        for (x, y, expected) in [
+            (json!(743), json!(371), (0.743, 0.371)),
+            (json!(743.0), json!(0), (0.743, 0.)),
+            (json!(1000), json!(1), (1., 0.001)),
+            (json!(742.5), json!(371), (0.7425, 0.371)),
+            (json!(0.743), json!(0.371), (0.743, 0.371)),
+            (json!(1), json!(1), (1., 1.)),
+        ] {
+            assert_eq!(click(x, y).unwrap(), expected);
+        }
+        for (x, y) in [
+            (json!(1.1), json!(0.1)),
+            (json!(1), json!(1.01)),
+            (json!(1.5), json!(1)),
+            (json!(0), json!(2)),
+            (json!(743), json!(0.371)),
+            (json!(500), json!(1.5)),
+            (json!(1001), json!(20)),
+            (json!(-1), json!(500)),
+            (json!("743"), json!(371)),
+            (Value::Null, json!(371)),
+        ] {
+            assert!(click(x.clone(), y.clone()).is_err(), "({x}, {y})");
+        }
+        // The same units apply to flat targets, blocks and annotations.
+        let point = Target::Point(NormPoint { x: 0.743, y: 0.371 });
+        let steps = json!([{"move":{"target":{"point":{"x":743,"y":371}}}}]);
+        let Update::Block(block) = update("action_block", json!({"steps":steps})).unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            &block.steps()[0],
+            crate::control::ActionBlockStep::Move { target } if *target == point
+        ));
+        assert_eq!(
+            update("move", json!({"target":{"x":743,"y":371}})).unwrap(),
+            Update::Ready(Action::Move { target: point })
+        );
     }
 
     #[test]

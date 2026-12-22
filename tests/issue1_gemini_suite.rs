@@ -182,7 +182,7 @@ async fn live_rejects_out_of_range_click_then_runs_a_correction_on_the_same_sock
     let mut live = Live::open().await;
     live.rejected(
         "click",
-        json!({"target":{"point":{"x":925,"y":20}}}),
+        json!({"target":{"point":{"x":4736,"y":29}}}),
         "[0,1]",
     )
     .await;
@@ -654,7 +654,7 @@ async fn duplex_correction_requires_local_confirm_then_barge_in_keeps_the_same_s
     send(
         &mut socket,
         json!({"toolCall":{"functionCalls":[{
-            "id":"bad","name":"click","args":{"target":{"point":{"x":600,"y":800}}}
+            "id":"bad","name":"click","args":{"target":{"point":{"x":3072,"y":1152}}}
         }]}}),
     )
     .await;
