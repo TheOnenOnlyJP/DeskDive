@@ -76,6 +76,7 @@ async fn capture_excludes_the_hud_and_restores_even_after_a_backend_error() {
         .observe(CaptureRequest {
             monitor_id: Some("missing".into()),
             max_size: None,
+            ..Default::default()
         })
         .await;
     assert!(matches!(

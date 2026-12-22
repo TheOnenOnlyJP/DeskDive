@@ -49,6 +49,8 @@ impl Owner {
             && let Some(frame) = &self.client_observation
             && !frame.monitors.is_empty()
         {
+            // The caller chose its target on a frame of the whole display.
+            request.active_window_only = false;
             request.monitor_id = frame
                 .monitors
                 .iter()

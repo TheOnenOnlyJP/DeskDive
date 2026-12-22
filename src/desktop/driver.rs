@@ -34,6 +34,8 @@ impl dyn DesktopBackend {
 }
 
 const HISTORY_LEN: usize = 16;
+/// A smaller active window is a tooltip or a helper, not the application.
+const MIN_WINDOW: u32 = 64;
 /// Maximum RGBA allocation retained by one backend, excluding caller-owned frames.
 pub const FRAME_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -218,7 +220,16 @@ fn observe_inner(
     publish: bool,
 ) -> Result<Observation, DesktopError> {
     let monitors = driver.monitors()?;
-    let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
+    let mut bounds =
+        CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
+    if request.active_window_only
+        && let Some(window) = driver.active_window()?.and_then(|window| window.bounds)
+        && let Some(visible) = window.intersection(bounds)
+        && visible.width >= MIN_WINDOW
+        && visible.height >= MIN_WINDOW
+    {
+        bounds = visible;
+    }
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
     if w == 0 || h == 0 {
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));

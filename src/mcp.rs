@@ -438,6 +438,7 @@ async fn call(
             let capture = CaptureRequest {
                 monitor_id: request.monitor_id.clone(),
                 max_size: request.max_size,
+                ..Default::default()
             };
             let since = last
                 .as_ref()

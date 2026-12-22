@@ -149,6 +149,7 @@ async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_
             .observe(CaptureRequest {
                 monitor_id: Some(id.into()),
                 max_size: Some((48, 27)),
+                ..Default::default()
             })
             .await
             .unwrap();

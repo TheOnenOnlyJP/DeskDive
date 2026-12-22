@@ -173,7 +173,7 @@ impl Driver for FakeDesktop {
         }
         let x = bounds.x.abs_diff(s.desktop.x);
         let y = bounds.y.abs_diff(s.desktop.y);
-        if !s.monitors.iter().any(|m| m.bounds == bounds) {
+        if bounds.intersection(s.desktop) != Some(bounds) {
             return Err(DesktopError::Backend("capture geometry".into()));
         }
         Ok(image::imageops::crop_imm(&s.frame, x, y, bounds.width, bounds.height).to_image())

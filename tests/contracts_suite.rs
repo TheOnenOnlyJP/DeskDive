@@ -1817,6 +1817,7 @@ async fn client_observe_cannot_change_or_supply_the_dialogue_frame() {
         .observe(CaptureRequest {
             monitor_id: Some("remote".into()),
             max_size: Some((100, 100)),
+            ..Default::default()
         })
         .await
         .unwrap();

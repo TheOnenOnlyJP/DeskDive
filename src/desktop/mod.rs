@@ -202,6 +202,25 @@ pub struct CaptureRequest {
     pub monitor_id: Option<String>,
     /// Maximum output (width, height) in pixels, preserving aspect ratio.
     pub max_size: Option<(u32, u32)>,
+    /// Crop to the visible part of the active window. The full region is
+    /// captured when no usable window is active.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_window_only: bool,
+}
+
+/// How much of the selected display each observation shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureScope {
+    #[default]
+    Desktop,
+    ActiveWindow,
+}
+
+impl CaptureScope {
+    pub fn active_window_only(self) -> bool {
+        self == Self::ActiveWindow
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -833,6 +833,7 @@ pub async fn run_with_options(
     let mut report = Report::default();
     let request = CaptureRequest {
         monitor_id: config.control.monitor_id.clone(),
+        active_window_only: config.control.capture_scope.active_window_only(),
         ..Default::default()
     };
     if let Err(e) = display(&mut report, hud, request).await {

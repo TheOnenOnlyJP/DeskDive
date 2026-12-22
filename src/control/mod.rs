@@ -553,6 +553,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),
+                active_window_only: settings.capture_scope.active_window_only(),
                 ..Default::default()
             },
         }

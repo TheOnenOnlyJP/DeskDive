@@ -27,6 +27,7 @@ async fn retained_4k_ids_resolve_after_pixel_eviction() {
             .observe(CaptureRequest {
                 monitor_id: Some(display.id.clone()),
                 max_size: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -422,4 +423,92 @@ fn a_copilot_start_entry_does_not_identify_a_browser_window() {
             FocusMatch::None
         );
     }
+}
+
+#[tokio::test]
+async fn active_window_scope_crops_one_app_and_clicks_its_physical_pixels() {
+    use deskdive::control::ControlConfig;
+
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        width: 5120,
+        height: 1440,
+    };
+    let d = FakeDesktop::with_monitors(vec![MonitorInfo {
+        id: "G9".into(),
+        bounds: screen,
+        scale_factor: 1.25,
+        primary: true,
+        work_area: None,
+    }])
+    .unwrap();
+    let activate = |bounds| {
+        d.set_active_window(Some(WindowInfo {
+            id: "0x1".into(),
+            title: "Notes".into(),
+            app: None,
+            editable: None,
+            bounds,
+        }))
+    };
+    let window = |x, y, width, height| {
+        Some(Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    };
+    let config = |scope: &str| {
+        let source = format!("version = 1\n[routing]\nmotor = 'uia'\n[control]\n{scope}");
+        deskdive::config::AppConfig::from_toml_str(&source)
+            .map(|app| ControlConfig::from(&app).capture)
+    };
+    // Both side-by-side applications stay visible unless the user opts in.
+    assert_eq!(config("").unwrap(), CaptureRequest::default());
+    assert_eq!(
+        config("capture_scope = 'desktop'").unwrap(),
+        CaptureRequest::default()
+    );
+    assert!(config("capture_scope = 'window'").is_err());
+    let scoped = config("capture_scope = 'active-window'").unwrap();
+    assert!(scoped.active_window_only);
+
+    // A maximized window extends beyond the display by its invisible border.
+    activate(window(2552, -8, 2576, 1400));
+    let full = d.observe(CaptureRequest::default()).await.unwrap();
+    assert_eq!(full.bounds, screen);
+    let crop = d.observe(scoped.clone()).await.unwrap();
+    assert_eq!(Some(crop.bounds), window(2552, 0, 2568, 1392));
+    assert_eq!(crop.frame.dimensions(), (2568, 1392));
+    d.apply(
+        crop.observation_id,
+        Primitive::Move {
+            point: NormPoint { x: 1., y: 0. },
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let after = d.observe(CaptureRequest::default()).await.unwrap();
+    let point = after.pointer.unwrap().point.to_pixel(screen).unwrap();
+    assert_eq!(point, (5119, 0));
+
+    // Without a usable window the capture still shows the display.
+    for bounds in [
+        None,
+        window(-32000, -32000, 160, 28),
+        window(10, 10, 63, 400),
+    ] {
+        activate(bounds);
+        assert_eq!(d.observe(scoped.clone()).await.unwrap().bounds, screen);
+    }
+    // Clients that predate the field keep working in both directions.
+    let wire = serde_json::to_value(CaptureRequest::default()).unwrap();
+    assert!(wire.get("active_window_only").is_none());
+    assert_eq!(
+        serde_json::from_value::<CaptureRequest>(wire).unwrap(),
+        CaptureRequest::default()
+    );
 }

@@ -145,6 +145,7 @@ pub async fn run_local_self_check(
         catalog,
         CaptureRequest {
             monitor_id: config.control.monitor_id.clone(),
+            active_window_only: config.control.capture_scope.active_window_only(),
             ..Default::default()
         },
     )

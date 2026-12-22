@@ -24,6 +24,7 @@ verify = { provider = "shared", model = "deepseek-reasoner" }
 model_timeout_secs = 60
 action_block_enabled = false
 unknown_text_focus = "block"
+# capture_scope = "desktop"  # desktop, active-window
 interrupt_on_external_input = false
 wayland_monitor = false
 wayland_restore_token = false
