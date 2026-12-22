@@ -51,6 +51,7 @@ fn side_by_side(elements: Vec<Element>) -> Scan {
             window("notes.txt - Notepad", "Notepad.exe", false, 2560),
         ],
         elements,
+        ..Default::default()
     }
 }
 
@@ -215,28 +216,33 @@ fn raw(name: &str, control_type: i32, bounds: Rect) -> Raw {
 fn passwords_and_unusable_controls_are_never_candidates() {
     let area = rect(100, 100, 80, 30);
     let edit = raw("Email", 50004, area);
-    assert!(admit(edit.clone(), 0, G9).is_some());
-    let reject = |change: fn(&mut Raw)| {
+    assert!(admit(edit.clone(), 0, G9).is_ok());
+    let reject = |reason: DropReason, change: fn(&mut Raw)| {
         let mut control = edit.clone();
         change(&mut control);
-        assert!(admit(control.clone(), 0, G9).is_none(), "{control:?}");
+        let rejected = admit(control.clone(), 0, G9).unwrap_err();
+        assert_eq!(rejected.reason, reason, "{control:?}");
+        rejected.raw
     };
-    reject(|c| {
+    // Not even the diagnostics may name a protected field.
+    let protected = reject(DropReason::Password, |c| {
         c.name = "Password".into();
         c.password = true;
     });
-    reject(|c| c.enabled = false);
-    reject(|c| c.offscreen = true);
-    reject(|c| c.control_type = 50033);
-    reject(|c| c.bounds.width = 3);
-    reject(|c| c.bounds.x = 5118);
-    reject(|c| c.bounds.x = 6000);
-    reject(|c| {
+    assert!(protected.name.is_empty() && protected.automation_id.is_empty());
+    assert_eq!(protected.bounds, area);
+    reject(DropReason::Disabled, |c| c.enabled = false);
+    reject(DropReason::Offscreen, |c| c.offscreen = true);
+    reject(DropReason::Unsupported, |c| c.control_type = 50033);
+    reject(DropReason::Tiny, |c| c.bounds.width = 3);
+    reject(DropReason::Tiny, |c| c.bounds.x = 5118);
+    reject(DropReason::Offscreen, |c| c.bounds.x = 6000);
+    reject(DropReason::Unnamed, |c| {
         c.name = " ".into();
         c.automation_id.clear();
     });
     // Unnamed static content cannot be requested.
-    reject(|c| {
+    reject(DropReason::Unnamed, |c| {
         c.name.clear();
         c.control_type = 50020;
     });
@@ -407,17 +413,21 @@ async fn jev_chooses_only_with_calibrated_confidence_and_degrades_to_local_candi
     let locator = Locator { jev: Some(jev) };
     let (scan, obs) = (twins(), observation(G9));
     for index in 0..8 {
+        let mut note = Resolution::default();
         let event = locator
-            .resolve(&ctx(), &obs, "Save", &scan)
+            .resolve(&ctx(), &obs, "Save", &scan, &mut note)
             .await
             .unwrap()
             .unwrap();
         match event {
             MotorEvent::Target { bounds, .. } if index < 2 => {
+                assert_eq!(note.by, Some("jev"));
+                assert!(note.jev_confidence >= Some(0.7));
                 assert_eq!(bounds, Some(rect(900, 100, 80, 30)));
             }
             MotorEvent::Candidates { candidates, .. } if index >= 2 => {
                 assert_eq!(candidates.len(), 2);
+                assert_eq!(note.by, None);
             }
             other => panic!("{index}: {other:?}"),
         }
@@ -425,7 +435,9 @@ async fn jev_chooses_only_with_calibrated_confidence_and_degrades_to_local_candi
     // An exact unique name needs no request. The server is already finished.
     let requests = server.await.unwrap();
     assert!(matches!(
-        locator.resolve(&ctx(), &obs, "Print", &scan).await,
+        locator
+            .resolve(&ctx(), &obs, "Print", &scan, &mut Resolution::default())
+            .await,
         Ok(Some(MotorEvent::Target { .. }))
     ));
     let request = &requests[0];
@@ -459,6 +471,7 @@ async fn jev_offers_at_most_255_options_and_reports_a_missing_control() {
             &observation(G9),
             "the blue thing",
             &side_by_side(elements),
+            &mut Resolution::default(),
         )
         .await
         .unwrap();
@@ -534,4 +547,205 @@ async fn explicit_points_and_bounds_bypass_the_accessibility_tree() {
         panic!("{events:?}")
     };
     assert_eq!(point.to_pixel(G9).unwrap(), (2740, 115));
+}
+
+fn filtered(name: &str, reason: DropReason, covered_by: Option<&str>) -> Filtered {
+    Filtered {
+        name: name.into(),
+        automation_id: String::new(),
+        kind: Some(Kind::Button),
+        window: 0,
+        bounds: rect(700, 100, 80, 30),
+        reason,
+        covered_by: covered_by.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_explanation_adds_up_and_names_the_control_that_was_left_out() {
+    let mut scan = side_by_side(vec![
+        element(0, Kind::Button, "Save as", rect(100, 100, 80, 30)),
+        element(1, Kind::Text, "Save", rect(2700, 100, 80, 30)),
+        element(1, Kind::Button, "Print", rect(2800, 100, 80, 30)),
+    ]);
+    scan.filtered = vec![
+        filtered("Save", DropReason::Occluded, Some("deskdive.exe")),
+        filtered("Cancel", DropReason::Disabled, None),
+    ];
+    let report = explain("Save button", &scan, |_, _| false);
+    assert_eq!(report["role"], "button");
+    let candidates = report["candidates"].as_array().unwrap();
+    // A control without any similarity is not a candidate.
+    assert_eq!(candidates.len(), 2);
+    let expected = json!({
+        "text": 76, "automation_id": 0, "role": 12, "content": 0, "caption": 0,
+        "foreground": 6, "total": 94,
+    });
+    assert_eq!(candidates[0]["score"], expected);
+    assert_eq!(candidates[1]["score"]["role"], -10);
+    assert_eq!(candidates[1]["score"]["content"], -15);
+    assert_eq!(candidates[1]["score"]["total"], 75);
+    let missed = report["filtered_matches"].as_array().unwrap();
+    assert_eq!(missed.len(), 1);
+    assert_eq!(missed[0]["reason"], "occluded");
+    assert_eq!(missed[0]["covered_by"], "deskdive.exe");
+
+    // The denylist hides names in both windows of the report, not the scores.
+    let hidden = explain("Save button", &scan, |app, _| app != "Notepad.exe");
+    assert_eq!(hidden["candidates"][0]["name"], flight::REDACTED);
+    assert_eq!(hidden["candidates"][0]["score"], expected);
+    assert_eq!(hidden["candidates"][1]["name"], "Save");
+    assert_eq!(
+        hidden["filtered_matches"][0]["covered_by"],
+        flight::REDACTED
+    );
+}
+
+#[test]
+fn a_redacted_scan_contains_no_name_of_a_denied_window() {
+    let mut scan = side_by_side(vec![
+        element(0, Kind::Button, "Copy master key", rect(100, 100, 80, 30)),
+        element(1, Kind::Button, "Print", rect(2700, 100, 80, 30)),
+    ]);
+    scan.windows[0].title = "Vault - Bitwarden".into();
+    scan.elements[0].automation_id = "copyMasterKey".into();
+    scan.filtered = vec![filtered("Reveal", DropReason::Disabled, None)];
+    scan.stats = vec![
+        WindowScan {
+            window_title: "Vault - Bitwarden".into(),
+            app_name: "chrome.exe".into(),
+            ..Default::default()
+        },
+        WindowScan {
+            window_title: "notes.txt".into(),
+            top_cover: Some(Cover {
+                app: "chrome.exe".into(),
+                title: "Vault - Bitwarden".into(),
+                controls: 2,
+            }),
+            ..Default::default()
+        },
+    ];
+    let denylist = ["bitwarden".to_owned()];
+    scan.redact(|app, title| flight::privacy::denies(&denylist, app, title));
+    let text = serde_json::to_string(&scan).unwrap();
+    for name in ["Vault", "master", "Master", "Reveal", "chrome.exe"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+    assert!(text.contains("Print") && text.contains("notes.txt"));
+    // A snapshot can be read again by a later version.
+    let read: Scan = serde_json::from_str(&text).unwrap();
+    assert_eq!(read.elements, scan.elements);
+    assert_eq!(read.stats, scan.stats);
+}
+
+#[test]
+fn window_names_select_an_application_with_or_without_its_extension() {
+    let scan = side_by_side(vec![]);
+    for (name, index) in [
+        ("notepad", Some(1)),
+        ("Notepad.exe", Some(1)),
+        ("Google Chrome", Some(0)),
+        ("notes.txt", Some(1)),
+        ("slack", None),
+        ("no such application", None),
+    ] {
+        assert_eq!(window_named(name, &scan.windows), index, "{name}");
+    }
+}
+
+/// Real cases exported by `deskdive flight fixture`, and synthetic examples.
+#[test]
+fn recorded_fixtures_choose_the_expected_control() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/models/motor/uia/fixtures");
+    let mut cases = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let case: fixture::Fixture =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(case.passes(), Ok(true), "{}", path.display());
+        cases += 1;
+    }
+    assert!(cases >= 2);
+}
+
+/// A busy screen with private names in every place that a scan can hold one.
+fn private_desktop() -> Scan {
+    let mut scan = side_by_side(vec![
+        element(
+            0,
+            Kind::TabItem,
+            "Payroll 2026 - Acme",
+            rect(10, 5, 200, 30),
+        ),
+        element(0, Kind::Button, "Settings", rect(300, 100, 80, 30)),
+        element(
+            0,
+            Kind::Button,
+            "Set aside for Marguerite",
+            rect(400, 100, 80, 30),
+        ),
+        element(0, Kind::Button, "+", rect(500, 100, 30, 30)),
+        element(0, Kind::Text, "Marguerite Okonkwo", rect(100, 500, 200, 20)),
+        element(
+            0,
+            Kind::ListItem,
+            "marguerite okonkwo",
+            rect(90, 495, 220, 30),
+        ),
+        element(1, Kind::Button, "Send to Okonkwo", rect(2700, 100, 80, 30)),
+        element(1, Kind::Button, "", rect(2800, 100, 80, 30)),
+        element(1, Kind::Button, "Close", rect(5063, 0, 57, 40)),
+    ]);
+    for (index, id) in [
+        (1, "SettingsButton"),
+        (2, "acme_payrollRow"),
+        (6, "sendButton"),
+        (7, "NewTab"),
+    ] {
+        scan.elements[index].automation_id = id.into();
+    }
+    scan.windows[0].title = "Payroll 2026 - Acme - Google Chrome".into();
+    scan.windows[1].app = "AcmeLedger.exe".into();
+    scan.windows[1].title = "Okonkwo ledger".into();
+    scan
+}
+
+#[test]
+fn exported_fixtures_rank_like_the_original_without_its_names() {
+    let scan = private_desktop();
+    for (query, expect, passes) in [
+        ("Settings button", "Settings", true),
+        ("Set button", "Settings", false),
+        ("new tab button", "NewTab", true),
+        ("+", "+", true),
+        ("close in ledger", "Close", true),
+        ("send in the ledger window", "Send to Okonkwo", true),
+        ("Print", "none", true),
+        // Short words must not make the search for made-up names endless.
+        ("a b c d e s settings", "Settings", false),
+    ] {
+        let exported = fixture::export(query, &scan, expect).unwrap();
+        assert_eq!(exported.passes, passes, "{query}");
+        let json = exported.fixture.to_json();
+        let read: fixture::Fixture = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.passes(), Ok(passes), "{query}");
+        let lower = json.to_lowercase();
+        for private in ["payroll", "acme", "marguerite", "okonkwo", "2026", "aside"] {
+            assert!(!lower.contains(private), "{query}: {private} in {json}");
+        }
+        if !query.contains("ledger") {
+            assert!(!lower.contains("ledger"), "{query}: {json}");
+        }
+    }
+    let error = fixture::export("Save", &scan, "Save").err().unwrap();
+    assert!(error.contains("--expect none"), "{error}");
+    let mut covered = scan;
+    covered.filtered = vec![filtered("Save", DropReason::Occluded, None)];
+    let error = fixture::export("Save", &covered, "Save").err().unwrap();
+    assert!(error.contains("occluded"), "{error}");
 }

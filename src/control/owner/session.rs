@@ -276,6 +276,12 @@ impl Owner {
         if state != Paused {
             self.status.pause_cause = None;
         }
+        if let Some(recorder) = flight::active() {
+            recorder.event(
+                "session_state",
+                serde_json::json!({"state": state, "pause_cause": self.status.pause_cause}),
+            );
+        }
         self.status.review_id = None;
         self.still_notice = None;
         if let Some(pending) = &self.pending {
@@ -292,6 +298,10 @@ impl Owner {
         self.client_observation = None;
         self.annotations = None;
         let drained = self.drain_cancelled(true, cause).await;
+        // A review can end without a result for its action.
+        if let Some(attempt) = self.flight.take() {
+            attempt.abandon();
+        }
         self.record_outcome(if state == Terminated {
             CommandOutcome::Stopped
         } else {
@@ -381,6 +391,9 @@ impl Owner {
                         message => message,
                     };
                     self.record_outcome(CommandOutcome::AppliedUnverified);
+                    if let Some(attempt) = &self.flight {
+                        attempt.unverified("interrupted_after_input");
+                    }
                     self.last = None;
                     self.client_observation = None;
                     self.status.observation_id = None;

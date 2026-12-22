@@ -185,7 +185,7 @@ impl Owner {
         });
         let mut scene = self.scene();
         let context = self.hud_context();
-        self.job = Some(Box::pin(async move {
+        self.job = Some(Box::pin(flight::scope(self.flight.clone(), async move {
             let result = async {
                 work.wait(work.desktop.release_all_inputs()).await?;
                 let frame = work.capture(work.capture_request.clone()).await?;
@@ -219,7 +219,7 @@ impl Owner {
             }
             .await;
             (work, Completion::Proposed(reply, result))
-        }));
+        })));
     }
 
     pub(super) async fn cancel_review(&mut self, id: u64) -> Result<(), ControlError> {
@@ -235,6 +235,7 @@ impl Owner {
         reply: Option<Destination>,
         result: Result<ResultMsg, ControlError>,
     ) {
+        self.flight_end(&result);
         self.finalize_active_step(&result);
         let outcome_result = result.map_err(Arc::new);
         // The original submitter has already received its Nack. The brain and
@@ -365,6 +366,7 @@ impl Owner {
             still: matches!(pending.update, Update::StillExport),
             tool: pending.tool,
             grant: pending.grant,
+            attempted: true,
             ..Destination::new(pending.origin)
         };
         self.status.review_id = None;

@@ -359,7 +359,7 @@ impl DesktopBackend for ActionFeedback {
 }
 
 // Never echo a run of printable keys, even if it was submitted as a chord.
-fn shortcut(chord: &[String]) -> Option<String> {
+pub(crate) fn shortcut(chord: &[String]) -> Option<String> {
     let (key, modifiers) = chord.split_last()?;
     let mut accelerator = false;
     for modifier in modifiers {

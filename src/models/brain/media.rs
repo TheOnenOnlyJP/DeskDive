@@ -51,15 +51,28 @@ impl Vision {
     }
 }
 
+/// An encoded image and how it was made.
+#[derive(Debug)]
+pub(in crate::models) struct Encoded {
+    pub base64: String,
+    pub size: (u32, u32),
+    pub source: (u32, u32),
+    /// Reductions, including those that were needed to fit the byte limit.
+    pub resize_passes: u32,
+    pub jpeg_bytes: usize,
+}
+
 /// Encode off the async executor, preserving aspect ratio without upscaling.
 pub async fn jpeg(frame: Arc<RgbaImage>, limit: u32) -> Result<String, ModelError> {
-    encode(frame, limit, usize::MAX).await
+    encode(frame, limit, usize::MAX)
+        .await
+        .map(|encoded| encoded.base64)
 }
 
 pub(in crate::models) async fn realtime_jpeg(
     frame: Arc<RgbaImage>,
     limit: u32,
-) -> Result<String, ModelError> {
+) -> Result<Encoded, ModelError> {
     encode(frame, limit, 256 * 1024).await
 }
 
@@ -79,13 +92,19 @@ fn rgba_to_rgb(frame: &RgbaImage) -> RgbImage {
         .expect("rgb buffer length matches image dimensions")
 }
 
-async fn encode(frame: Arc<RgbaImage>, limit: u32, max_bytes: usize) -> Result<String, ModelError> {
+async fn encode(
+    frame: Arc<RgbaImage>,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<Encoded, ModelError> {
     tokio::task::spawn_blocking(move || {
         let (width, height) = frame.dimensions();
         if width == 0 || height == 0 {
             return Err(ModelError::Protocol("Empty screen capture".into()));
         }
+        let mut resize_passes = 0;
         let mut rgb = if width.max(height) > limit {
+            resize_passes += 1;
             let (new_w, new_h) = fit_dimensions(width, height, limit);
             let resized =
                 image::imageops::resize(frame.as_ref(), new_w, new_h, FilterType::Triangle);
@@ -100,8 +119,15 @@ async fn encode(frame: Arc<RgbaImage>, limit: u32, max_bytes: usize) -> Result<S
                 .encode_image(&rgb)
                 .map_err(|_| ModelError::Protocol("Cannot encode screen capture".into()))?;
             if bytes.len().div_ceil(3) * 4 <= max_bytes {
-                return Ok(STANDARD.encode(&bytes));
+                return Ok(Encoded {
+                    base64: STANDARD.encode(&bytes),
+                    size: rgb.dimensions(),
+                    source: (width, height),
+                    resize_passes,
+                    jpeg_bytes: bytes.len(),
+                });
             }
+            resize_passes += 1;
             rgb = image::imageops::resize(
                 &rgb,
                 (rgb.width() * 3 / 4).max(1),
@@ -136,6 +162,23 @@ pub(in crate::models) fn pcm(encoded: &str) -> Result<crate::models::Pcm, ModelE
 mod tests {
     use super::*;
     use image::DynamicImage;
+
+    #[tokio::test]
+    async fn reported_size_is_the_size_of_the_encoded_jpeg() {
+        // Noise does not compress, so the byte limit forces more reductions.
+        let mut seed = 1u32;
+        let noise = RgbaImage::from_fn(1600, 900, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgba(seed.to_le_bytes())
+        });
+        let encoded = realtime_jpeg(Arc::new(noise), 1024).await.unwrap();
+        let bytes = STANDARD.decode(&encoded.base64).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), encoded.size);
+        assert_eq!(encoded.jpeg_bytes, bytes.len());
+        assert_eq!(encoded.source, (1600, 900));
+        assert!(encoded.resize_passes > 1 && encoded.size.0 < 1024);
+    }
 
     #[tokio::test]
     async fn jpeg_encoding_matches_dynamic_image_reference_for_shared_frames() {

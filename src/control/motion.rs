@@ -1,5 +1,6 @@
 //! Translate grounded targets into backend primitives on their source frame.
 use crate::desktop::Primitive;
+use crate::flight;
 use crate::models::{
     Input, Output,
     motor::{self, telemetry},
@@ -52,6 +53,39 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
         return Err(ControlError::InvalidRequest("Invalid target".into()));
     }
     Ok(goal)
+}
+
+fn fail(reason: &'static str) {
+    if let Some(attempt) = flight::current() {
+        attempt.fail(reason);
+    }
+}
+
+fn reranked(verdict: &Result<RerankVerdict, ModelError>, candidates: usize, elapsed: Duration) {
+    let Some(attempt) = flight::current() else {
+        return;
+    };
+    let (outcome, index) = match verdict {
+        Ok(RerankVerdict::Selected { index }) => ("selected", Some(*index)),
+        Ok(RerankVerdict::Uncertain) => ("uncertain", None),
+        Err(ModelError::DeadlineExceeded) => ("timeout", None),
+        Err(ModelError::Cancelled) => ("cancelled", None),
+        Err(_) => ("error", None),
+    };
+    attempt.event(
+        "rerank",
+        serde_json::json!({
+            "elapsed_ms": flight::ms(elapsed),
+            "candidates": candidates,
+            "outcome": outcome,
+            "index": index,
+        }),
+    );
+    if index.is_some() {
+        attempt.reranked();
+    } else if verdict.is_err() {
+        attempt.fail("ambiguous");
+    }
 }
 
 pub(super) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_333);
@@ -148,6 +182,11 @@ impl Work {
             .first()
             .ok_or_else(|| ModelError::Protocol("Missing motor target".into()))?;
         let end = targets.get(1).map(|t| t.0);
+        if let Some(attempt) = flight::current()
+            && let Ok(point) = point.to_pixel(before.bounds)
+        {
+            attempt.target(point, bounds);
+        }
         let primitive = match goal {
             MotorGoal::Locate { .. } => {
                 self.record_pointer(before, None, point)?;
@@ -349,16 +388,22 @@ impl Work {
                     );
                 };
                 let index = match candidates.len() {
-                    0 => return Err(ModelError::Protocol("Target not found".into()).into()),
+                    0 => {
+                        fail("target_not_found");
+                        return Err(ModelError::Protocol("Target not found".into()).into());
+                    }
                     1 => 0,
                     _ => {
                         let input = RerankInput::grounded(query, frame, &candidates);
-                        match self
+                        let started = Instant::now();
+                        let verdict = self
                             .decide(|decider, ctx| decider.rerank_candidates(ctx, input))
-                            .await?
-                        {
+                            .await;
+                        reranked(&verdict, candidates.len(), started.elapsed());
+                        match verdict? {
                             RerankVerdict::Selected { index } => index,
                             RerankVerdict::Uncertain => {
+                                fail("ambiguous");
                                 return Err(
                                     ModelError::Protocol("Ambiguous motor target".into()).into()
                                 );
@@ -378,6 +423,7 @@ impl Work {
             Some(MotorEvent::Finished { status }) => match status {
                 MotorStatus::Completed => Ok(None),
                 MotorStatus::TargetNotFound => {
+                    fail("target_not_found");
                     Err(ModelError::Protocol("Target not found".into()).into())
                 }
                 MotorStatus::Cancelled => Err(ModelError::Cancelled.into()),

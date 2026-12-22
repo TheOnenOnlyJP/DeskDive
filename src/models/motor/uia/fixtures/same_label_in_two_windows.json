@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "query": "save in notepad",
+  "expect": {"element":2},
+  "windows": [
+    {"app":"chrome.exe","bounds":{"height":1380,"width":2560,"x":0,"y":0},"foreground":true,"title":"bacela dicela"},
+    {"app":"Notepad.exe","bounds":{"height":1380,"width":2560,"x":2560,"y":0},"foreground":false,"title":"focela notepad"}
+  ],
+  "elements": [
+    {"automation_id":"","bounds":{"height":30,"width":80,"x":100,"y":100},"kind":"button","name":"save","window":0},
+    {"automation_id":"","bounds":{"height":30,"width":90,"x":2600,"y":100},"kind":"button","name":"save gucela","window":1},
+    {"automation_id":"SaveHacela","bounds":{"height":30,"width":80,"x":2700,"y":100},"kind":"button","name":"save","window":1},
+    {"automation_id":"","bounds":{"height":20,"width":40,"x":2720,"y":105},"kind":"text","name":"save","window":1}
+  ]
+}

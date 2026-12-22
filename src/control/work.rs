@@ -7,6 +7,7 @@ use crate::{
     desktop::{
         FocusMatch, InterventionSource, Primitive, TextEntryEvidence, focus::pick_focus_window,
     },
+    flight,
     models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
     overlay::{
         ConfirmPreview, HudContext, HudPresentation, PillState, ReviewPrompt, Scene,
@@ -194,12 +195,17 @@ impl Work {
     // A failed refresh after an input cannot leave its original frame current.
     pub async fn after(&mut self, receipt: Receipt) -> Result<Observation, ResultMsg> {
         self.last = None;
-        self.capture(self.capture_request.clone())
-            .await
-            .map_err(|err| ResultMsg::AppliedUnverified {
-                receipt,
-                reason: format!("Action executed. Capture failed: {err}"),
-            })
+        let frame = self.capture(self.capture_request.clone()).await;
+        if let Some(attempt) = flight::current() {
+            match &frame {
+                Ok(frame) => attempt.after_captured(frame.captured_at),
+                Err(_) => attempt.unverified("after_capture_failed"),
+            }
+        }
+        frame.map_err(|err| ResultMsg::AppliedUnverified {
+            receipt,
+            reason: format!("Action executed. Capture failed: {err}"),
+        })
     }
 
     pub(super) async fn apply_now(
@@ -392,6 +398,14 @@ impl Work {
                 }
                 _ => None,
             };
+            if let Some(attempt) = flight::current()
+                && let ResolvedStep::Move(target)
+                | ResolvedStep::Click { target, .. }
+                | ResolvedStep::Scroll { target, .. }
+                | ResolvedStep::Drag { from: target, .. } = pin.step
+            {
+                attempt.target(target.point, target.bounds);
+            }
             let receipt = self.apply(before, primitive).await?;
             return Ok((receipt, roi));
         }
@@ -806,6 +820,9 @@ impl Work {
             match self.wait(self.verify.assess(self.ctx.clone(), check)).await {
                 Ok(verdict) => verdict,
                 Err(error) => {
+                    if let Some(attempt) = flight::current() {
+                        attempt.unverified("verify_error");
+                    }
                     return Ok(ResultMsg::AppliedUnverified {
                         receipt,
                         reason: format!("Action executed. Verification failed: {error}"),
@@ -813,6 +830,12 @@ impl Work {
                 }
             }
         };
+        flight::mark("verify_ms");
+        if matches!(verdict, Verdict::Uncertain { .. })
+            && let Some(attempt) = flight::current()
+        {
+            attempt.unverified("verified_uncertain");
+        }
         Ok(ResultMsg::Verified(Evidence {
             observation_id,
             verdict,

@@ -144,6 +144,12 @@ impl Owner {
             || self.job.is_some() && self.pending.is_none()
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
+        let (input, distance) = match &event.kind {
+            InputKind::Motion { dx, dy } => ("mouse_deadband", Some(dx.hypot(*dy).round())),
+            InputKind::Key { .. } => ("key_interrupt", None),
+            InputKind::Button { .. } => ("mouse_button", None),
+            InputKind::Scroll { .. } => ("mouse_wheel", None),
+        };
         let takeover = match event.kind {
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
                 if self
@@ -158,6 +164,7 @@ impl Owner {
                 }
                 self.last_escape = Some(event);
                 if !matches!(self.status.state, Paused | Terminated) {
+                    self.flight_pause("escape", serde_json::json!({"cause": cause}));
                     let _ = self.pause_for(cause).await;
                 }
                 return;
@@ -208,6 +215,10 @@ impl Owner {
             }
         };
         if takeover && (running || self.status.state == Reviewing) {
+            self.flight_pause(
+                input,
+                serde_json::json!({"cause": cause, "distance_px": distance}),
+            );
             let _ = self.pause_for(cause).await;
         }
     }

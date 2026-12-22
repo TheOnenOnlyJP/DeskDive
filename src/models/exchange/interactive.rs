@@ -16,6 +16,7 @@ use crate::{
     config::EpochSnapshot,
     control::{ExecutionMode, ResultMsg},
     desktop::{NormPoint, Observation},
+    flight,
     frame::{FrameDelivery, FrameGate, FrameReason},
     models::{
         Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, Pcm, Speech, SpeechEvent,
@@ -120,6 +121,10 @@ pub(in crate::models) trait InteractiveWire: Send + Sync {
         tools: Option<Vec<Value>>,
     ) -> BoxFuture<'a, Result<(), ModelError>>;
     fn audio_policy(&self) -> AudioPolicy;
+    /// Requested image detail, for diagnostics.
+    fn media_resolution(&self) -> Option<&str> {
+        None
+    }
     fn encode(&mut self, message: Outbound<'_>) -> Frames;
     fn decode(
         &mut self,
@@ -170,7 +175,14 @@ struct EncodedFrame {
     id: u64,
     revision: u64,
     view: View,
-    data: Result<Option<String>, ModelError>,
+    data: Result<Option<media::Encoded>, ModelError>,
+    /// Present only while the flight recorder runs.
+    source: Option<flight::FrameRef>,
+}
+
+/// The capture is not retained after encoding. Remember where it came from.
+fn frame_ref(observation: &Observation) -> Option<flight::FrameRef> {
+    flight::active().map(|recorder| flight::FrameRef::new(recorder, observation))
 }
 
 const IMAGE_BUDGET: u64 = 128;
@@ -421,6 +433,7 @@ impl Live {
                     revision,
                     view,
                     data,
+                    source,
                 }) = ready_frame.take()
                 {
                     // A tool or terminal packet can retire the hold while the
@@ -431,6 +444,7 @@ impl Live {
                         break;
                     }
                     let Some(data) = data? else {
+                        session.frame_unchanged(id);
                         session
                             .delivered(
                                 &destination,
@@ -447,7 +461,14 @@ impl Live {
                         self.usage.record_skipped_frame();
                         break;
                     };
-                    session.send_image(&ctx, &mut connection, data).await?;
+                    let name = match view {
+                        View::Screen => "screen",
+                        View::Mark { .. } => "mark",
+                        View::Clear => "clear",
+                    };
+                    session
+                        .send_image(&ctx, &mut connection, data, name, source)
+                        .await?;
                     match view {
                         View::Mark { clean } => session.marked_source = Some(clean),
                         View::Screen | View::Clear => {
@@ -709,6 +730,65 @@ fn declarations(motor: MotorMode, mode: ExecutionMode, blocks: bool, still: bool
     list
 }
 
+/// A tool call as the model sent it, reduced to what may be recorded.
+struct ReceivedCall {
+    id: String,
+    name: String,
+    args: Value,
+}
+
+impl ReceivedCall {
+    fn new(call: &ToolCall) -> Self {
+        Self {
+            id: call.id.clone(),
+            name: call.name.chars().take(64).collect(),
+            args: call
+                .args
+                .as_ref()
+                .map_or(Value::Null, flight::privacy::args),
+        }
+    }
+
+    fn arrived(&self, turn: u64) {
+        let Some(recorder) = flight::active() else {
+            return;
+        };
+        recorder.tool_received(&self.id, turn);
+        let (wire_event, frame_age_ms) = recorder.wire_age().unzip();
+        recorder.event(
+            "tool_call",
+            json!({
+                "command_id": self.id,
+                "tool": self.name,
+                "args": self.args,
+                "turn": turn,
+                "wire_event": wire_event,
+                "frame_age_ms": frame_age_ms,
+            }),
+        );
+    }
+
+    fn checked<T>(&self, stage: &'static str, update: &Result<T, tools::ToolError>) {
+        if let (Some(recorder), Err(error)) = (flight::active(), update) {
+            recorder.event(
+                "tool_rejected",
+                json!({"command_id": self.id, "stage": stage, "code": error.code()}),
+            );
+        }
+    }
+
+    fn refuse(calls: &[Self], stage: &'static str, code: &'static str) {
+        if let Some(recorder) = flight::active() {
+            for call in calls {
+                recorder.event(
+                    "tool_rejected",
+                    json!({"command_id": call.id, "stage": stage, "code": code}),
+                );
+            }
+        }
+    }
+}
+
 impl Brain for Live {
     fn supports_pointing(&self) -> bool {
         true
@@ -794,6 +874,8 @@ struct Session {
     prefixes: Prefixes,
     folded: SessionMemory,
     staged: StagedTurn,
+    /// Captures replaced by a newer one since the last upload.
+    superseded: u32,
 }
 
 impl Session {
@@ -822,15 +904,55 @@ impl Session {
         &mut self,
         ctx: &Ctx,
         connection: &mut Connection,
-        data: String,
+        data: media::Encoded,
+        view: &'static str,
+        source: Option<flight::FrameRef>,
     ) -> Result<(), ModelError> {
-        connection.dispatch(ctx, Outbound::Image(data)).await?;
+        if let Some(recorder) = flight::active() {
+            recorder.wire_image(&flight::WireImage {
+                base64: &data.base64,
+                size: data.size,
+                source: data.source,
+                resize_passes: data.resize_passes,
+                jpeg_bytes: data.jpeg_bytes,
+                media_resolution: connection.wire.media_resolution(),
+                view,
+                frame: source,
+                generation: ctx.generation_id,
+                turn: self.turns_ended + 1,
+                superseded: std::mem::take(&mut self.superseded),
+            });
+        }
+        connection
+            .dispatch(ctx, Outbound::Image(data.base64))
+            .await?;
         self.usage.record_image();
         self.images += 1;
         if self.images >= IMAGE_BUDGET {
             self.request_rotation(EpochRotationReason::ImageBudget);
         }
         Ok(())
+    }
+
+    fn frame_unchanged(&mut self, observation_id: u64) {
+        if let Some(recorder) = flight::active() {
+            recorder.event(
+                "frame_skipped",
+                json!({
+                    "reason": "unchanged",
+                    "observation_id": observation_id,
+                    "last_sent_observation_id": self.gate.last_sent_observation_id(),
+                    "superseded": std::mem::take(&mut self.superseded),
+                    "turn": self.turns_ended + 1,
+                }),
+            );
+        }
+    }
+
+    fn offer(&mut self, observation: Observation, revision: u64) {
+        if self.latest.replace((observation, revision)).is_some() {
+            self.superseded += 1;
+        }
     }
 
     async fn delivered(
@@ -885,6 +1007,7 @@ impl Session {
     fn admit_pointing(&mut self, edge: u32) {
         while let Some((source, revision, position)) = self.pointing.pop_front() {
             let id = source.observation_id;
+            let origin = frame_ref(&source);
             let (view, pixels) = match position {
                 Some(_) if self.clean_source == Some((id, revision)) => (
                     View::Mark {
@@ -920,6 +1043,7 @@ impl Session {
                         revision,
                         view,
                         data,
+                        source: origin,
                     }
                 }
                 .boxed(),
@@ -942,6 +1066,7 @@ impl Session {
                         id: observation.observation_id,
                         revision,
                         view: View::Screen,
+                        source: frame_ref(&observation),
                         data: if skip {
                             Ok(None)
                         } else {
@@ -990,7 +1115,7 @@ impl Session {
                         scene_revision,
                     })) => {
                         fresh |= observation.captured_at >= next_frame;
-                        self.latest = Some((observation, scene_revision));
+                        self.offer(observation, scene_revision);
                     }
                     Some(Some(BrainInput::ToolResult { command_id, result })) => {
                         self.deferred_tools.push_back((command_id, result));
@@ -1028,7 +1153,7 @@ impl Session {
             }) => {
                 let had_cached = self.latest.is_some();
                 let captured_at = observation.captured_at;
-                self.latest = Some((observation, scene_revision));
+                self.offer(observation, scene_revision);
                 if !self.can_upload() {
                     self.scene.revision = scene_revision;
                     self.scene.observation_id = self.gate.last_sent_observation_id();
@@ -1195,6 +1320,9 @@ impl Session {
                         },
                     )
                     .await?;
+                if let Some(recorder) = flight::active() {
+                    recorder.result_sent(command_id);
+                }
                 self.done_while_pending = false;
             }
         }
@@ -1356,6 +1484,9 @@ impl Session {
                 Event::SpeechStarted | Event::Interrupted => {}
                 Event::Transcript(text) => {
                     self.revoke();
+                    if let Some(recorder) = flight::active() {
+                        recorder.transcript(&text);
+                    }
                     match destination {
                         Destination::Brain(_) => {
                             StagedTurn::append_delta(&mut self.transcript, &text);
@@ -1377,6 +1508,9 @@ impl Session {
                     }
                 }
                 Event::Transcribed(text) => {
+                    if let Some(recorder) = flight::active() {
+                        recorder.transcript(&text);
+                    }
                     if let Destination::Speech(events) = destination {
                         self.transcript = text;
                         if !self.speaking {
@@ -1515,7 +1649,8 @@ impl Session {
             // the retired observation to the next turn.
             if let Some(clean) = self.marked_source.take() {
                 let data = media::realtime_jpeg(clean, connection.vision_max_edge).await?;
-                self.send_image(ctx, connection, data).await?;
+                self.send_image(ctx, connection, data, "restore", None)
+                    .await?;
             }
         }
         Ok(Some(invalidated))
@@ -1555,8 +1690,19 @@ impl Session {
         // addresses independent batches and may reuse a completed id.
         let mut ids = HashSet::new();
         let mut batch = Vec::with_capacity(calls.len());
+        // Recorded before any check, so that every rejected call leaves a trace.
+        let received: Vec<_> = flight::active()
+            .into_iter()
+            .flat_map(|_| &calls)
+            .map(ReceivedCall::new)
+            .collect();
+        let turn = self.turns_ended + 1;
+        for call in &received {
+            call.arrived(turn);
+        }
         for ToolCall { id, name, args } in calls {
             if id.trim().is_empty() || name.trim().is_empty() {
+                ReceivedCall::refuse(&received, "envelope", "MISSING_ID_OR_NAME");
                 return Err(ModelError::Protocol(
                     "Live tool call requires a nonempty string id and name".into(),
                 ));
@@ -1565,20 +1711,31 @@ impl Session {
                 continue;
             }
             if self.pending.contains_key(&id) || !ids.insert(id.clone()) {
+                ReceivedCall::refuse(&received, "envelope", "DUPLICATE_CALL_ID");
                 return Err(ModelError::Protocol("Duplicate Live tool call id".into()));
             }
             let tool = if name == "observe" { "inspect" } else { &name };
-            let update =
-                if !history::tool_allowed(tool, ctx.execution_mode, self.blocks, self.still) {
-                    Err(ModelError::Protocol(
-                        "The current execution mode or profile does not permit this tool".into(),
-                    )
-                    .into())
-                } else {
-                    args.map_err(tools::ToolError::from)
-                        .and_then(|args| tools::checked(self.motor, tool, args, false))
-                        .map(|(update, _)| update)
-                };
+            let allowed = history::tool_allowed(tool, ctx.execution_mode, self.blocks, self.still);
+            let stage = if !allowed {
+                "permission"
+            } else if args.is_err() {
+                "decode"
+            } else {
+                "validate"
+            };
+            let update = if !allowed {
+                Err(ModelError::Protocol(
+                    "The current execution mode or profile does not permit this tool".into(),
+                )
+                .into())
+            } else {
+                args.map_err(tools::ToolError::from)
+                    .and_then(|args| tools::checked(self.motor, tool, args, false))
+                    .map(|(update, _)| update)
+            };
+            if let Some(call) = received.iter().find(|call| call.id == id) {
+                call.checked(stage, &update);
+            }
             batch.push((id, name, update));
         }
         if batch.is_empty() {
@@ -1587,6 +1744,20 @@ impl Session {
         // Validate every sibling before reserving ids or advancing the scene.
         if batch.iter().any(|(_, _, update)| update.is_err()) {
             self.malformed_calls += 1;
+            if let Some(recorder) = flight::active() {
+                let rejected = batch.iter().filter(|(.., update)| update.is_err()).count();
+                recorder.event(
+                    "tool_batch_rejected",
+                    json!({
+                        "command_ids": batch.iter().map(|(id, ..)| id).collect::<Vec<_>>(),
+                        "rejected": rejected,
+                        "skipped_siblings": batch.len() - rejected,
+                        "consecutive": self.malformed_calls,
+                        "correction_sent": self.malformed_calls <= RETRY_LIMIT,
+                        "turn": turn,
+                    }),
+                );
+            }
             if self.malformed_calls > RETRY_LIMIT {
                 return Err(ModelError::Protocol(format!(
                     "{} consecutive malformed desktop tool calls",

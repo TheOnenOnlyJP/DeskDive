@@ -22,6 +22,7 @@ mod work;
 
 pub use block::{ActionBlock, ActionBlockStep, BlockOutcome};
 pub use claim::{ClaimError, DesktopClaim};
+pub(crate) use owner::shortcut;
 pub use owner::{
     admission::AdmissionDecision,
     authority::{Authority, ExecutionEpoch, GrantId, GrantLease, GrantOwner, ProposalOrigin},

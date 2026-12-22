@@ -28,7 +28,9 @@ use windows_sys::{
 };
 
 use super::*;
-pub(crate) use focus::{is_window_cloaked, window_process_name};
+pub(crate) use focus::{
+    interactive_desktop, is_window_cloaked, window_elevated, window_process_name,
+};
 use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{ReviewScrollHit, is_own_input, take_overlay_press, take_overlay_wheel};
 
@@ -368,6 +370,25 @@ impl Driver for Win32Desktop {
 
     fn click_count(&self, count: u8) {
         input::click_count(count)
+    }
+
+    fn under_pointer(&self) -> Option<crate::flight::PointerTruth> {
+        let point = PhysicalPixels::enter().ok()?.cursor().ok()?;
+        let (hwnd, foreground) = unsafe {
+            (
+                GetAncestor(WindowFromPoint(point), GA_ROOT),
+                GetAncestor(GetForegroundWindow(), GA_ROOT),
+            )
+        };
+        let mut title = [0; 256];
+        let length = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+        Some(crate::flight::PointerTruth {
+            cursor: (point.x, point.y),
+            hwnd: hwnd as usize,
+            app: window_process_name(hwnd),
+            title: String::from_utf16_lossy(&title[..length.max(0) as usize]),
+            foreground: foreground as usize,
+        })
     }
 
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {

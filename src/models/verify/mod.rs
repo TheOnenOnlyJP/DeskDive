@@ -10,7 +10,8 @@ use super::{
 };
 use crate::{
     desktop::Rect,
-    frame::{FrameGate, RoiComparison},
+    flight,
+    frame::{DirtyRect, FrameGate, RoiComparison},
 };
 
 mod visual;
@@ -131,12 +132,32 @@ pub(super) fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
     }
 }
 
+fn record(comparison: RoiComparison, roi: Rect, outside: Option<Option<DirtyRect>>) {
+    if let Some(attempt) = flight::current() {
+        let roi_result = match comparison {
+            RoiComparison::MeaningfulChange => "meaningful_change",
+            RoiComparison::CursorFlickerOnly => "cursor_flicker_only",
+            RoiComparison::Unchanged => "unchanged",
+            RoiComparison::Inconclusive => "inconclusive",
+        };
+        attempt.compared(serde_json::json!({
+            "roi_result": roi_result,
+            "roi": roi,
+            // The whole screen is only compared if the region did not change.
+            "screen_compared": outside.is_some(),
+            "dirty_rect": outside.flatten(),
+        }));
+    }
+}
+
 fn pixel_change(check: &Check, explicit: Option<Rect>) -> Verdict {
     let Some(roi) = explicit.or(check.target_roi) else {
         return unknown();
     };
     let mut gate = FrameGate::default();
-    match gate.compare_roi(&check.before, &check.after, roi) {
+    let comparison = gate.compare_roi(&check.before, &check.after, roi);
+    record(comparison, roi, None);
+    match comparison {
         RoiComparison::MeaningfulChange => Verdict::Confirmed {
             reason: "Region changed".into(),
         },
@@ -152,6 +173,7 @@ fn pixel_change(check: &Check, explicit: Option<Rect>) -> Verdict {
             gate.observe(&check.before);
             gate.mark_sent(check.before.observation_id);
             let delta = gate.observe(&check.after);
+            record(comparison, roi, Some(delta.dirty_rect));
             let reason = if delta.dirty_rect.is_some() {
                 "Screen changed outside the target region"
             } else if delta.send_frame {

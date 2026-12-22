@@ -20,6 +20,7 @@ use deskdive::{
         spawn_ipc_server, watch::Watcher,
     },
     desktop::{self, DesktopBackend},
+    flight,
     host::{HostError, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey},
     mcp,
@@ -287,6 +288,15 @@ async fn launch(
             models,
             server: None,
         });
+    }
+    if app.flight.enabled {
+        let monitors = flight::monitors(&*desktop).await;
+        // A session must still start if its diagnostics cannot.
+        match flight::install(&app, &root.join("flight"), &monitors) {
+            Ok(Some(dir)) => tracing::info!(dir = %dir.display(), "Flight recorder running"),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Flight recorder unavailable"),
+        }
     }
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
     let (mut models, runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
@@ -1161,6 +1171,7 @@ fn start(cli: Cli) -> Result<(), Error> {
             }
         }
     });
+    flight::flush(std::time::Duration::from_millis(500));
     // Tokio stdin may still have a blocking read in progress after SIGINT.
     runtime.shutdown_background();
     result

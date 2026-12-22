@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use windows::Win32::Foundation::POINT as UiaPoint;
 
 use super::*;
 use crate::desktop::{DesktopBackend, NormPoint, Win32Desktop};
@@ -20,10 +19,10 @@ async fn live_desktop_controls_map_to_physical_pixels() {
         println!("  {} {:?} at {}x", m.id, m.bounds, m.scale_factor);
     }
     // Let applications build their trees, then measure a warm scan.
-    scan(screen).await.unwrap();
+    scan(screen, ScanOptions::default()).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let started = Instant::now();
-    let scan = scan(screen).await.unwrap();
+    let scan = scan(screen, ScanOptions::default()).await.unwrap();
     let elapsed = started.elapsed();
     println!(
         "{} controls and labels in {} windows, {elapsed:?}",
@@ -127,33 +126,5 @@ async fn live_desktop_controls_map_to_physical_pixels() {
             ),
             other => println!("  {query:?} -> {other:?}, {elapsed:?}"),
         }
-    }
-}
-
-impl Walker {
-    /// Whether the hit element or an ancestor is this control, or another
-    /// representation with the same rectangle such as the cells of one row.
-    fn is_at(&self, element: &Element, x: i32, y: i32) -> bool {
-        let area = |r: Rect| u64::from(r.width) * u64::from(r.height);
-        unsafe {
-            let Ok(tree) = self.automation.ControlViewWalker() else {
-                return false;
-            };
-            let mut next = self.automation.ElementFromPoint(UiaPoint { x, y });
-            for _ in 0..32 {
-                let Ok(hit) = next else { return false };
-                let name = hit.CurrentName().unwrap_or_default().to_string();
-                let r = hit.CurrentBoundingRectangle().unwrap_or_default();
-                let r = rect(r.left, r.top, r.right, r.bottom);
-                if name.split_whitespace().eq(element.name.split_whitespace())
-                    || (r.intersection(element.bounds) == Some(element.bounds)
-                        && area(r) <= area(element.bounds) * 5 / 4)
-                {
-                    return true;
-                }
-                next = tree.GetParentElement(&hit);
-            }
-        }
-        false
     }
 }

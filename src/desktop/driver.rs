@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::*;
-use crate::control::ActionPacing;
+use crate::{control::ActionPacing, flight};
 
 // Scope the observer to this action future, including its intermediate glide samples.
 tokio::task_local! {
@@ -63,6 +63,10 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
         self.button(button, pressed)
     }
     fn click_count(&self, _count: u8) {}
+    /// What a press would hit right now. Diagnostics only.
+    fn under_pointer(&self) -> Option<flight::PointerTruth> {
+        None
+    }
     fn wheel(&self, delta: i32) -> Result<(), DesktopError>;
     fn before_key_down(
         &self,
@@ -387,6 +391,13 @@ impl<D: Driver> Action<'_, D> {
         Ok(())
     }
 
+    /// Compare the intended pixel with the real one. This never changes a click.
+    fn verify_aim(&self, requested: Option<(i32, i32)>) {
+        if let Some(attempt) = flight::current() {
+            attempt.before_press(requested, self.driver.under_pointer());
+        }
+    }
+
     fn resolve_current(&self, id: u64) -> Result<Rect, DesktopError> {
         self.driver.core().resolve(id, &self.driver.monitors()?)
     }
@@ -508,8 +519,17 @@ impl<D: Driver> Action<'_, D> {
                     self.glide_to(id, target, &monitors).await?;
                 }
             }
-            Primitive::Press { button } => self.set(Held::Button(*button), true)?,
-            Primitive::Release { button } => self.set(Held::Button(*button), false)?,
+            Primitive::Press { button } => {
+                self.verify_aim(None);
+                self.set(Held::Button(*button), true)?;
+                flight::mark("down_ms");
+            }
+            Primitive::Release { button } => {
+                self.set(Held::Button(*button), false)?;
+                if let Some(attempt) = flight::current() {
+                    attempt.released();
+                }
+            }
             Primitive::Click {
                 point,
                 button,
@@ -520,6 +540,7 @@ impl<D: Driver> Action<'_, D> {
                 }
                 let target = target_pixel(*point)?;
                 self.glide_to(id, target, &monitors).await?;
+                flight::mark("travel_ms");
                 tokio::task::yield_now().await;
                 let (hover, hold) = match self.pacing {
                     ActionPacing::Calm => (300, 32),
@@ -538,13 +559,20 @@ impl<D: Driver> Action<'_, D> {
                     {
                         return Err(DesktopError::Cancelled);
                     }
+                    self.verify_aim(Some(target));
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
                     let pressed = Instant::now();
+                    if let Some(attempt) = flight::current() {
+                        attempt.pressed();
+                    }
                     next_press = pressed + Duration::from_millis(50);
                     self.wait_until(pressed + Duration::from_millis(hold))
                         .await?;
                     self.set(Held::Button(*button), false)?;
+                    if let Some(attempt) = flight::current() {
+                        attempt.released();
+                    }
                 }
                 self.driver.click_count(0);
             }
@@ -552,9 +580,15 @@ impl<D: Driver> Action<'_, D> {
                 let from = target_pixel(*from)?;
                 let to = target_pixel(*to)?;
                 self.glide_to(id, from, &monitors).await?;
+                flight::mark("travel_ms");
+                self.verify_aim(Some(from));
                 self.set_at(Held::Button(*button), true, Some(from))?;
+                flight::mark("down_ms");
                 self.travel(id, from, to, &monitors).await?;
                 self.set_at(Held::Button(*button), false, Some(to))?;
+                if let Some(attempt) = flight::current() {
+                    attempt.released();
+                }
             }
             Primitive::Scroll { target, delta } => {
                 let target = target_pixel(*target)?;

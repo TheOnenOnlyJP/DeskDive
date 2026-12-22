@@ -9,8 +9,16 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
+    Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, LPARAM},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+    System::{
+        StationsAndDesktops::{
+            CloseDesktop, DESKTOP_READOBJECTS, GetProcessWindowStation, GetUserObjectInformationW,
+            OpenInputDesktop, UOI_FLAGS, USEROBJECTFLAGS,
+        },
+        Threading::OpenProcessToken,
+    },
     UI::WindowsAndMessaging::{
         EnumWindows, GetForegroundWindow, GetPropW, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
@@ -22,6 +30,8 @@ use super::{DesktopError, PILL_PROPERTY, win32_plan, window_class};
 use crate::desktop::focus::{FocusCandidate, executable_basename};
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+/// Winuser.h. The station has a visible display surface.
+const WSF_VISIBLE: u32 = 1;
 const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 const FOREGROUND_SETTLE_POLL: Duration = Duration::from_millis(10);
 
@@ -69,6 +79,71 @@ pub(crate) fn window_process_name(hwnd: HWND) -> Option<String> {
     }
     let full_path = String::from_utf16_lossy(&buffer[..len as usize]);
     executable_basename(&full_path)
+}
+
+/// Whether a window belongs to an elevated process, which ignores input from
+/// this one. None if Windows does not say.
+pub(crate) fn window_elevated(hwnd: HWND) -> Option<bool> {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+        let denied = !opened && GetLastError() == ERROR_ACCESS_DENIED;
+        CloseHandle(process);
+        if !opened {
+            // A process of our own level always lets us read its token.
+            return denied.then_some(true);
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        );
+        CloseHandle(token);
+        (read != 0).then_some(elevation.TokenIsElevated != 0)
+    }
+}
+
+/// Whether this process can see the desktop that the user is looking at. A
+/// service or a remote shell gets an empty window list instead of an error.
+pub(crate) fn interactive_desktop() -> Result<(), String> {
+    unsafe {
+        let station = GetProcessWindowStation();
+        let mut flags = USEROBJECTFLAGS::default();
+        let mut size = 0;
+        if station.is_null()
+            || GetUserObjectInformationW(
+                station,
+                UOI_FLAGS,
+                (&raw mut flags).cast(),
+                size_of::<USEROBJECTFLAGS>() as u32,
+                &mut size,
+            ) == 0
+        {
+            return Err("this process has no window station".into());
+        }
+        if flags.dwFlags & WSF_VISIBLE == 0 {
+            return Err(
+                "this process runs in a non-interactive window station, such as a service or an SSH session"
+                    .into(),
+            );
+        }
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            return Err("the input desktop is not accessible. It can be locked or belong to another session".into());
+        }
+        CloseDesktop(desktop);
+    }
+    Ok(())
 }
 
 fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {

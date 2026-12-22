@@ -36,6 +36,8 @@ pub(super) struct Destination {
     pub grant: Option<GrantLease>,
     pub command_reply: Option<Reply<()>>,
     pub queued: Duration,
+    /// Whether the flight recorder has an attempt for this command.
+    pub attempted: bool,
 }
 
 impl Destination {
@@ -50,6 +52,7 @@ impl Destination {
             grant: None,
             command_reply: None,
             queued: Duration::ZERO,
+            attempted: false,
         }
     }
 
@@ -1112,6 +1115,7 @@ impl Owner {
         if let Some(lease) = reply.grant.take() {
             self.authority.release(lease.id);
         }
+        self.flight_refused(&reply, &result);
         if reply.caller.is_none() && (self.instant_turn || reply.tool.is_some()) {
             match &result {
                 Err(ControlError::Model(ModelError::Cancelled)) => {

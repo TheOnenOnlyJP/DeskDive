@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "query": "export report button",
+  "expect": {"element":2},
+  "windows": [
+    {"app":"chrome.exe","bounds":{"height":1380,"width":2560,"x":0,"y":0},"foreground":true,"title":"bacela dicela"},
+    {"app":"program1.exe","bounds":{"height":1380,"width":2560,"x":2560,"y":0},"foreground":false,"title":"focela"}
+  ],
+  "elements": [
+    {"automation_id":"","bounds":{"height":30,"width":80,"x":100,"y":100},"kind":"button","name":"report gucela","window":0},
+    {"automation_id":"","bounds":{"height":30,"width":80,"x":300,"y":100},"kind":"button","name":"export","window":0},
+    {"automation_id":"ExportReportButton","bounds":{"height":30,"width":80,"x":2700,"y":100},"kind":"button","name":"","window":1}
+  ]
+}

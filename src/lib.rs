@@ -7,6 +7,7 @@ pub mod control;
 pub mod daemon;
 pub mod desktop;
 pub mod diagnostics;
+pub mod flight;
 pub mod frame;
 pub mod host;
 pub mod i18n;

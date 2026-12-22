@@ -15,9 +15,11 @@ use crate::desktop::{NormPoint, Observation, Rect};
 mod dexter;
 pub mod grounding;
 pub(crate) mod telemetry;
-pub(in crate::models) mod uia;
+pub(crate) mod uia;
 #[cfg(target_os = "windows")]
 mod uia_win32;
+#[cfg(target_os = "windows")]
+pub(crate) use uia_win32::{foreground_window, visible_windows};
 pub(super) mod vision;
 
 /// A query can also specify absolute desktop pixels as `{"bounds": Rect}`,

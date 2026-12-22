@@ -269,6 +269,11 @@ pub(in crate::models) struct ToolError {
 }
 
 impl ToolError {
+    /// Stable, and safe to record. The message can quote the model.
+    pub(in crate::models) fn code(&self) -> &'static str {
+        self.code
+    }
+
     pub(in crate::models) fn is_target_mismatch(&self) -> bool {
         self.code == TARGET_MODE_MISMATCH
     }

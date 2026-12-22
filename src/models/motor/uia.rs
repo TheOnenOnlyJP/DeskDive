@@ -2,15 +2,20 @@
 //! controls that a click can reach; the matcher and the optional Jev request are portable.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
-use std::{cmp::Reverse, collections::BTreeSet, time::Duration};
+use std::{cmp::Reverse, collections::BTreeSet, sync::Arc, time::Duration};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use url::Url;
 
 use super::{Ctx, ModelError, MotorEvent, Observation, Rect, center, grounding, vision::Http};
-use crate::models::{
-    GroundingCandidate, ProfileConfig, decider::candidate_id, exchange::usage::Billing,
+use crate::{
+    flight,
+    models::{GroundingCandidate, ProfileConfig, decider::candidate_id, exchange::usage::Billing},
 };
+
+pub(crate) mod fixture;
 
 /// Everything a click needs must arrive in this window, including slow applications.
 pub(super) const SCAN_BUDGET: Duration = Duration::from_millis(180);
@@ -23,8 +28,9 @@ const MARGIN: i32 = 5;
 const WEAK: i32 = 30;
 const MAX_CANDIDATES: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
     Button,
     CheckBox,
     ComboBox,
@@ -65,6 +71,12 @@ impl Kind {
             50031 => Self::SplitButton,
             _ => return None,
         })
+    }
+
+    fn uia(self) -> i32 {
+        (50000..=50031)
+            .find(|&id| Self::from_uia(id) == Some(self))
+            .expect("every kind has a UIA type")
     }
 
     pub(super) fn is_content(self) -> bool {
@@ -118,16 +130,16 @@ pub(super) struct Raw {
     pub bounds: Rect,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct Window {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Window {
     pub title: String,
     pub app: String,
     pub foreground: bool,
     pub bounds: Rect,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct Element {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Element {
     pub name: String,
     pub automation_id: String,
     pub kind: Kind,
@@ -137,34 +149,227 @@ pub(super) struct Element {
     pub bounds: Rect,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct Scan {
+/// Why a control of the accessibility tree is not a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DropReason {
+    Password,
+    Disabled,
+    Offscreen,
+    /// A type that never takes a click, such as a pane.
+    Unsupported,
+    Unnamed,
+    Tiny,
+    /// Another window is on top at the center of the control.
+    Occluded,
+    /// More controls than one window may offer.
+    Cap,
+}
+
+/// A named control that was left out. Kept only for diagnostics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Filtered {
+    pub name: String,
+    pub automation_id: String,
+    pub kind: Option<Kind>,
+    pub window: usize,
+    pub bounds: Rect,
+    pub reason: DropReason,
+    /// The application on top of an occluded control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Cover {
+    pub app: String,
+    pub title: String,
+    pub controls: u32,
+}
+
+/// How the walk of one window went. It explains a control that is missing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct WindowScan {
+    pub window_title: String,
+    pub app_name: String,
+    pub hwnd: usize,
+    /// None if Windows did not say. An elevated window ignores our input.
+    pub elevated: Option<bool>,
+    pub is_foreground: bool,
+    pub queue_ms: f64,
+    pub scan_ms: f64,
+    pub not_started: bool,
+    pub hit_deadline: bool,
+    pub hit_cap: bool,
+    /// Labels only. Controls were still collected.
+    pub content_capped: bool,
+    pub read_errors: u32,
+    pub controls_admitted: u32,
+    pub content_admitted: u32,
+    pub dropped_occluded: u32,
+    pub dropped_disabled: u32,
+    pub dropped_offscreen: u32,
+    pub dropped_unnamed: u32,
+    pub dropped_tiny: u32,
+    pub dropped_password: u32,
+    pub dropped_unsupported: u32,
+    pub top_cover: Option<Cover>,
+}
+
+impl WindowScan {
+    pub(super) fn dropped(&mut self, reason: DropReason) {
+        *match reason {
+            DropReason::Password => &mut self.dropped_password,
+            DropReason::Disabled => &mut self.dropped_disabled,
+            DropReason::Offscreen => &mut self.dropped_offscreen,
+            DropReason::Unsupported => &mut self.dropped_unsupported,
+            DropReason::Unnamed => &mut self.dropped_unnamed,
+            DropReason::Tiny => &mut self.dropped_tiny,
+            DropReason::Occluded => &mut self.dropped_occluded,
+            DropReason::Cap => {
+                self.content_capped = true;
+                return;
+            }
+        } += 1;
+    }
+
+    fn incomplete(&self) -> bool {
+        self.not_started || self.hit_deadline || self.hit_cap
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Scan {
     pub windows: Vec<Window>,
     pub elements: Vec<Element>,
+    /// One entry for each window, in the same order.
+    #[serde(default)]
+    pub stats: Vec<WindowScan>,
+    /// Empty unless the scan was asked for details.
+    #[serde(default)]
+    pub filtered: Vec<Filtered>,
+    /// Protected fields, without their names.
+    #[serde(default)]
+    pub password_rects: Vec<Rect>,
+}
+
+impl Scan {
+    /// Remove every name that belongs to a window on the denylist.
+    pub(crate) fn redact(&mut self, denies: impl Fn(&str, &str) -> bool) {
+        let denied: Vec<_> = self
+            .windows
+            .iter()
+            .map(|window| denies(&window.app, &window.title))
+            .collect();
+        let hide = |text: &mut String| *text = flight::REDACTED.into();
+        let is_denied = |window: usize| denied.get(window) == Some(&true);
+        for element in self.elements.iter_mut().filter(|e| is_denied(e.window)) {
+            hide(&mut element.name);
+            hide(&mut element.automation_id);
+        }
+        for filtered in &mut self.filtered {
+            if is_denied(filtered.window) {
+                hide(&mut filtered.name);
+                hide(&mut filtered.automation_id);
+            }
+            if let Some(app) = &mut filtered.covered_by
+                && denies(app, "")
+            {
+                hide(app);
+            }
+        }
+        for (index, window) in self.windows.iter_mut().enumerate() {
+            if is_denied(index) {
+                hide(&mut window.title);
+                hide(&mut window.app);
+            }
+        }
+        for stats in &mut self.stats {
+            if denies(&stats.app_name, &stats.window_title) {
+                hide(&mut stats.window_title);
+                hide(&mut stats.app_name);
+            }
+            if let Some(cover) = &mut stats.top_cover
+                && denies(&cover.app, &cover.title)
+            {
+                hide(&mut cover.app);
+                hide(&mut cover.title);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ScanOptions {
+    /// Also keep the names of filtered controls and check window privileges.
+    pub detail: bool,
+    /// Rank as if this application were active.
+    pub foreground: Option<String>,
+}
+
+/// A rejected control. The name of a protected field is already gone.
+#[derive(Debug)]
+pub(super) struct Rejected {
+    pub reason: DropReason,
+    pub raw: Raw,
+}
+
+impl Rejected {
+    /// A control that passed every test of its own.
+    pub(super) fn element(reason: DropReason, element: Element) -> Self {
+        Self {
+            reason,
+            raw: Raw {
+                name: element.name,
+                automation_id: element.automation_id,
+                control_type: element.kind.uia(),
+                enabled: true,
+                offscreen: false,
+                password: false,
+                bounds: element.bounds,
+            },
+        }
+    }
 }
 
 /// Keep a control only if it can be named and clicked inside the captured region.
 /// Password fields never leave this function, not even by name.
-pub(super) fn admit(raw: Raw, window: usize, visible: Rect) -> Option<Element> {
-    if raw.password || !raw.enabled || raw.offscreen {
-        return None;
-    }
-    let kind = Kind::from_uia(raw.control_type)?;
+pub(super) fn admit(mut raw: Raw, window: usize, visible: Rect) -> Result<Element, Rejected> {
+    let kind = Kind::from_uia(raw.control_type);
     let name = clean(&raw.name);
-    if name.is_empty() && (kind.is_content() || raw.automation_id.trim().is_empty()) {
-        return None;
+    let area = raw.bounds.intersection(visible);
+    let reason = if raw.password {
+        raw.name.clear();
+        raw.automation_id.clear();
+        DropReason::Password
+    } else if !raw.enabled {
+        DropReason::Disabled
+    } else if raw.offscreen {
+        DropReason::Offscreen
+    } else if kind.is_none() {
+        DropReason::Unsupported
+    } else if name.is_empty()
+        && (kind.is_some_and(Kind::is_content) || raw.automation_id.trim().is_empty())
+    {
+        DropReason::Unnamed
+    } else if area.is_none() {
+        DropReason::Offscreen
+    } else {
+        DropReason::Tiny
+    };
+    match (reason, kind, area) {
+        (DropReason::Tiny, Some(kind), Some(bounds)) if bounds.width >= 4 && bounds.height >= 4 => {
+            Ok(Element {
+                name,
+                automation_id: raw.automation_id,
+                kind,
+                window,
+                bounds,
+            })
+        }
+        _ => Err(Rejected { reason, raw }),
     }
-    let bounds = raw
-        .bounds
-        .intersection(visible)
-        .filter(|bounds| bounds.width >= 4 && bounds.height >= 4)?;
-    Some(Element {
-        name,
-        automation_id: raw.automation_id,
-        kind,
-        window,
-        bounds,
-    })
 }
 
 fn clean(text: &str) -> String {
@@ -268,7 +473,17 @@ fn hinted_windows(phrase: &[String], windows: &[Window]) -> Option<BTreeSet<usiz
     (known.is_some() || !titled.is_empty()).then_some(titled)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The first window of an application or title, as named in a query.
+pub(super) fn window_named(name: &str, windows: &[Window]) -> Option<usize> {
+    let mut phrase = words(name);
+    if phrase.last().is_some_and(|word| word == "exe") {
+        phrase.pop();
+    }
+    hinted_windows(&phrase, windows)?.into_iter().next()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Role {
     Button,
     Tab,
@@ -324,6 +539,19 @@ impl Role {
             Self::Item => matches!(kind, Kind::ListItem | Kind::TreeItem | Kind::DataItem),
         }
     }
+}
+
+/// Every part of a ranking decision. `text` and `automation_id` do not add up:
+/// the better one counts, and a partial overlap limits the total.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Score {
+    pub text: i32,
+    pub automation_id: i32,
+    pub role: i32,
+    pub content: i32,
+    pub caption: i32,
+    pub foreground: i32,
+    pub total: i32,
 }
 
 #[derive(Debug)]
@@ -406,29 +634,33 @@ impl Query {
         (found * 50 / label.len().max(name.len())) as i32
     }
 
-    fn score(&self, element: &Element, windows: &[Window]) -> i32 {
+    fn score(&self, element: &Element, windows: &[Window]) -> Score {
         let name = words(&element.name);
         let id = identifier_words(&element.automation_id);
         let window = &windows[element.window];
-        let mut score = Self::text(&name, &self.label).max(Self::text(&name, &self.full));
+        let mut parts = Score {
+            text: Self::text(&name, &self.label).max(Self::text(&name, &self.full)),
+            ..Default::default()
+        };
         if !id.is_empty()
             && (id == self.full
                 || id == self.label
                 || id.concat() == self.full.concat()
                 || id.concat() == self.label.concat())
         {
-            score = score.max(90);
+            parts.automation_id = 90;
         }
-        if score == 0 {
-            return 0;
+        let base = parts.text.max(parts.automation_id);
+        if base == 0 {
+            return parts;
         }
         // Role and focus cannot turn a partial overlap into a click.
-        let limit = if score < 50 { ACT - 1 } else { i32::MAX };
+        let limit = if base < 50 { ACT - 1 } else { i32::MAX };
         if let Some(role) = self.role {
-            score += if role.accepts(element.kind) { 12 } else { -10 };
+            parts.role = if role.accepts(element.kind) { 12 } else { -10 };
         }
         if element.kind.is_content() {
-            score -= 15;
+            parts.content = -15;
         }
         // Tabs and cards have their own close button. A bare "close" means the
         // caption button in the top right corner of the window.
@@ -439,25 +671,29 @@ impl Query {
             let left = i64::from(element.bounds.x) + i64::from(element.bounds.width / 2);
             let top = i64::from(element.bounds.y) - i64::from(window.bounds.y);
             if right - left <= 240 && top <= 60 {
-                score += 8;
+                parts.caption = 8;
             }
         }
         if window.foreground {
-            score += 6;
+            parts.foreground = 6;
         }
-        score.min(limit)
+        let bonus = parts.role + parts.content + parts.caption + parts.foreground;
+        parts.total = (base + bonus).min(limit);
+        parts
+    }
+
+    fn selects(&self, window: usize) -> bool {
+        self.windows
+            .as_ref()
+            .is_none_or(|windows| windows.contains(&window))
     }
 
     fn rank<'a>(&self, scan: &'a Scan) -> Vec<(i32, &'a Element)> {
         let mut ranked: Vec<_> = scan
             .elements
             .iter()
-            .filter(|element| {
-                self.windows
-                    .as_ref()
-                    .is_none_or(|windows| windows.contains(&element.window))
-            })
-            .map(|element| (self.score(element, &scan.windows), element))
+            .filter(|element| self.selects(element.window))
+            .map(|element| (self.score(element, &scan.windows).total, element))
             .collect();
         ranked.sort_by_key(|(score, _)| Reverse(*score));
         ranked
@@ -509,6 +745,93 @@ fn decide<'a>(ranked: &[(i32, &'a Element)]) -> Match<'a> {
         0 | 1 => Match::Missing,
         _ => Match::Ambiguous(close),
     }
+}
+
+impl Match<'_> {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Found(_) => "found",
+            Self::Ambiguous(_) => "ambiguous",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+const TOP: usize = 5;
+
+/// Describe a ranking for a person. `denies` hides the names of a window, but
+/// the scores are the real ones.
+fn explain(text: &str, scan: &Scan, denies: impl Fn(&str, &str) -> bool) -> Value {
+    let query = Query::parse(text, &scan.windows);
+    let ranked = query.rank(scan);
+    let hidden: Vec<_> = scan
+        .windows
+        .iter()
+        .map(|window| denies(&window.app, &window.title))
+        .collect();
+    let name = |window: usize, text: &str| {
+        if hidden[window] {
+            flight::REDACTED.to_owned()
+        } else {
+            clip(text, 120)
+        }
+    };
+    let entry = |element: &Element, score: Score| {
+        let window = &scan.windows[element.window];
+        json!({
+            "name": name(element.window, &element.name),
+            "automation_id": name(element.window, &element.automation_id),
+            "kind": element.kind,
+            "app": name(element.window, &window.app),
+            "window_title": name(element.window, &window.title),
+            "hwnd": scan.stats.get(element.window).map(|stats| stats.hwnd),
+            "bounds": element.bounds,
+            "score": score,
+        })
+    };
+    let candidates: Vec<_> = ranked
+        .iter()
+        .take_while(|(score, _)| *score > 0)
+        .take(TOP)
+        .map(|(_, element)| entry(element, query.score(element, &scan.windows)))
+        .collect();
+    // Would a control have been clicked if the scan had not left it out?
+    let mut filtered: Vec<_> = scan
+        .filtered
+        .iter()
+        .filter(|control| query.selects(control.window))
+        .filter_map(|control| {
+            let element = Element {
+                name: control.name.clone(),
+                automation_id: control.automation_id.clone(),
+                kind: control.kind.unwrap_or(Kind::Group),
+                window: control.window,
+                bounds: control.bounds,
+            };
+            let score = query.score(&element, &scan.windows);
+            (score.total >= ACT).then(|| {
+                let mut entry = entry(&element, score);
+                entry["kind"] = json!(control.kind);
+                entry["reason"] = json!(control.reason);
+                entry["covered_by"] = json!(control.covered_by.as_ref().map(|app| {
+                    if denies(app, "") {
+                        flight::REDACTED
+                    } else {
+                        app
+                    }
+                }));
+                (score.total, entry)
+            })
+        })
+        .collect();
+    filtered.sort_by_key(|(score, _)| Reverse(*score));
+    json!({
+        "role": query.role,
+        "app_hint": query.windows.as_ref().map(|windows| json!({"windows": windows})),
+        "outcome": decide(&ranked).name(),
+        "candidates": candidates,
+        "filtered_matches": filtered.into_iter().take(TOP).map(|(_, entry)| entry).collect::<Vec<_>>(),
+    })
 }
 
 fn target(obs: &Observation, element: &Element) -> Result<MotorEvent, ModelError> {
@@ -597,6 +920,7 @@ impl Jev {
         query: &str,
         options: &[&'a Element],
         windows: &[Window],
+        note: &mut Resolution,
     ) -> Result<Option<&'a Element>, ModelError> {
         let mut criteria = serde_json::Map::new();
         for (index, element) in options.iter().enumerate() {
@@ -652,6 +976,7 @@ impl Jev {
         if answer["type"] != "choice" || confidence.is_none() {
             return Err(ModelError::Protocol("Invalid control choice".into()));
         }
+        note.jev_confidence = confidence;
         if choice == NONE || confidence < Some(CONFIDENT) {
             return Ok(None);
         }
@@ -666,8 +991,128 @@ impl Jev {
 use super::uia_win32::scan;
 
 #[cfg(not(target_os = "windows"))]
-async fn scan(_: Rect) -> Result<Scan, ModelError> {
+async fn scan(_: Rect, _: ScanOptions) -> Result<Scan, ModelError> {
     Err(ModelError::Unavailable("UI Automation unavailable".into()))
+}
+
+/// Which step chose the control, for diagnostics.
+#[derive(Debug, Default)]
+struct Resolution {
+    by: Option<&'static str>,
+    window: Option<usize>,
+    bounds: Option<Rect>,
+    jev_confidence: Option<f64>,
+    jev_ms: Option<f64>,
+}
+
+impl Resolution {
+    fn choose(&mut self, by: &'static str, element: &Element) {
+        self.by = Some(by);
+        self.window = Some(element.window);
+        self.bounds = Some(element.bounds);
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Pass {
+    attempt: u8,
+    elapsed_ms: f64,
+    windows: usize,
+    controls: usize,
+    incomplete_windows: usize,
+}
+
+struct Survey {
+    scan: Arc<Scan>,
+    passes: Vec<Pass>,
+    finished: Instant,
+}
+
+/// Scan until the query has a candidate, at most twice.
+async fn survey(query: &str, visible: Rect, options: ScanOptions) -> Result<Survey, ModelError> {
+    let mut passes = Vec::with_capacity(2);
+    loop {
+        let started = Instant::now();
+        let scan = scan(visible, options.clone()).await?;
+        let finished = Instant::now();
+        passes.push(Pass {
+            attempt: passes.len() as u8 + 1,
+            elapsed_ms: flight::ms(finished - started),
+            windows: scan.windows.len(),
+            controls: scan.elements.len(),
+            incomplete_windows: scan.stats.iter().filter(|w| w.incomplete()).count(),
+        });
+        // Chromium builds its tree on the first request. Look once more before
+        // reporting a visible control as missing.
+        if passes.len() == 2
+            || !matches!(
+                decide(&Query::parse(query, &scan.windows).rank(&scan)),
+                Match::Missing
+            )
+        {
+            return Ok(Survey {
+                scan: Arc::new(scan),
+                passes,
+                finished,
+            });
+        }
+        tokio::time::sleep(SCAN_BUDGET).await;
+    }
+}
+
+/// Rank the live desktop without a model, a session or any input.
+#[cfg(target_os = "windows")]
+pub(crate) async fn probe(
+    query: &str,
+    screen: Rect,
+    foreground: Option<String>,
+    repeat: usize,
+    hit_test: bool,
+) -> Result<Value, ModelError> {
+    let (query, roi) = grounding::scoped(query)?;
+    let visible = roi.map_or(Some(screen), |roi| roi.intersection(screen));
+    let visible = visible.ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?;
+    let options = ScanOptions {
+        detail: true,
+        foreground,
+    };
+    let mut runs = Vec::new();
+    let mut last = None;
+    for run in 0..repeat.max(1) {
+        if run > 0 {
+            // Applications build their trees after the first request.
+            tokio::time::sleep(SCAN_BUDGET).await;
+        }
+        let started = Instant::now();
+        let survey = survey(&query, visible, options.clone()).await?;
+        runs.push(json!({
+            "run": run + 1,
+            "phase": if run == 0 { "cold" } else { "warm" },
+            "total_ms": flight::ms(started.elapsed()),
+            "scans": survey.passes,
+        }));
+        last = Some(survey.scan);
+    }
+    let scan = last.expect("at least one run");
+    let mut report = explain(&query, &scan, |_, _| false);
+    let ranked = Query::parse(&query, &scan.windows).rank(&scan);
+    if let Match::Found(element) = decide(&ranked) {
+        let point = center(element.bounds, screen)?
+            .to_pixel(screen)
+            .map_err(|error| ModelError::Protocol(error.to_string()))?;
+        report["target"] = json!({
+            "name": element.name, "kind": element.kind, "bounds": element.bounds,
+            "point": point, "app": scan.windows[element.window].app,
+        });
+        if hit_test {
+            report["hit_test"] = super::uia_win32::hit_test(element.clone(), point).await?;
+        }
+    }
+    report["query"] = json!(query);
+    report["runs"] = json!(runs);
+    report["windows"] = json!(scan.stats);
+    report["password_fields"] = json!(scan.password_rects.len());
+    Ok(report)
 }
 
 pub(super) struct Locator {
@@ -698,17 +1143,23 @@ impl Locator {
                 .ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?,
             None => obs.bounds,
         };
-        let mut scan = scan(visible).await?;
-        // Chromium builds its tree on the first request. Look once more before
-        // reporting a visible control as missing.
-        if matches!(
-            decide(&Query::parse(&query, &scan.windows).rank(&scan)),
-            Match::Missing
-        ) {
-            tokio::time::sleep(SCAN_BUDGET).await;
-            scan = self::scan(visible).await?;
+        let options = ScanOptions {
+            detail: flight::active().is_some(),
+            foreground: None,
+        };
+        let survey = survey(&query, visible, options).await?;
+        let attempt = flight::current();
+        if let Some(attempt) = &attempt {
+            attempt.scanned(&survey.scan.password_rects);
         }
-        self.resolve(ctx, obs, &query, &scan).await
+        let mut note = Resolution::default();
+        let event = self
+            .resolve(ctx, obs, &query, &survey.scan, &mut note)
+            .await;
+        if let Some(attempt) = &attempt {
+            record(attempt, query, survey, note);
+        }
+        event
     }
 
     async fn resolve(
@@ -717,6 +1168,7 @@ impl Locator {
         obs: &Observation,
         text: &str,
         scan: &Scan,
+        note: &mut Resolution,
     ) -> Result<Option<MotorEvent>, ModelError> {
         let query = Query::parse(text, &scan.windows);
         let ranked = query.rank(scan);
@@ -729,6 +1181,7 @@ impl Locator {
             "Matched a control name"
         );
         if let Match::Found(element) = outcome {
+            note.choose("local", element);
             return target(obs, element).map(Some);
         }
         if let Some(jev) = &self.jev {
@@ -739,12 +1192,17 @@ impl Locator {
                 .take(MAX_OPTIONS)
                 .collect();
             if !options.is_empty() {
+                let started = Instant::now();
                 let choice = match ctx.check_budget() {
-                    Ok(()) => jev.choose(text, &options, &scan.windows).await,
+                    Ok(()) => jev.choose(text, &options, &scan.windows, note).await,
                     Err(error) => Err(error),
                 };
+                note.jev_ms = Some(flight::ms(started.elapsed()));
                 match choice {
-                    Ok(Some(element)) => return target(obs, element).map(Some),
+                    Ok(Some(element)) => {
+                        note.choose("jev", element);
+                        return target(obs, element).map(Some);
+                    }
                     Ok(None) => {}
                     // The local result is still valid without the network.
                     Err(error) => tracing::warn!(%error, "Control disambiguation unavailable"),
@@ -773,6 +1231,59 @@ impl Locator {
                 .collect::<Result<_, ModelError>>()?,
         }))
     }
+}
+
+/// Save the ranking and the scan behind it. The writer thread does the work.
+fn record(attempt: &flight::Attempt, query: String, survey: Survey, note: Resolution) {
+    let recorder = attempt.recorder();
+    let Survey {
+        scan,
+        passes,
+        finished,
+    } = survey;
+    let window = note
+        .window
+        .and_then(|index| Some(scan.stats.get(index)?.hwnd));
+    if let Some(by) = note.by {
+        attempt.resolved(by, window, finished);
+    }
+    let denylist = recorder.denylist();
+    let denies = move |app: &str, title: &str| flight::privacy::denies(&denylist, app, title);
+    let identity = attempt.identify(json!({"query": query}));
+    let brain_target = note
+        .bounds
+        .and_then(|bounds| recorder.in_brain_image(bounds));
+    let snapshot = {
+        let (scan, denies, mut body) = (scan.clone(), denies.clone(), identity.clone());
+        recorder.event_later("uia_scan", move || {
+            let mut scan = Scan::clone(&scan);
+            scan.redact(&denies);
+            body["scan"] = json!(scan);
+            body
+        })
+    };
+    recorder.event_later("uia_resolve", move || {
+        let mut body = explain(&query, &scan, &denies);
+        if let (Value::Object(body), Value::Object(identity)) = (&mut body, identity) {
+            body.extend(identity);
+        }
+        let mut stats = Scan {
+            stats: scan.stats.clone(),
+            ..Default::default()
+        };
+        stats.redact(&denies);
+        body["scan_event"] = json!(snapshot);
+        body["scans"] = json!(passes);
+        body["windows"] = json!(stats.stats);
+        body["resolved_by"] = json!(note.by.unwrap_or("none"));
+        body["target_window"] = json!(window);
+        body["target_bounds"] = json!(note.bounds);
+        body["target_px_in_brain_image"] = json!(brain_target);
+        body["jev_confidence"] = json!(note.jev_confidence);
+        body["jev_ms"] = json!(note.jev_ms);
+        body["password_fields"] = json!(scan.password_rects.len());
+        body
+    });
 }
 
 #[cfg(test)]

@@ -154,6 +154,10 @@ impl InteractiveWire for GeminiLive {
         AudioPolicy::Continuous
     }
 
+    fn media_resolution(&self) -> Option<&str> {
+        self.media_resolution
+    }
+
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
             Outbound::Text(text) => json!({"realtimeInput":{"text":text}}),

@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::desktop::{InputEvent, InputKind, InputSource, TextEntryEvidence};
+use crate::flight;
 use crate::models::{BrainEvent, BrainInput, BudgetGuard, Ctx, Output, Pcm, SpeechEvent};
 use crate::overlay::{HudContext, HudCue, HudCueKind, HudPhase, OverlayEvent, PillState, Scene};
 
@@ -25,6 +26,7 @@ mod intervention;
 use intervention::InputUse;
 pub(super) mod session;
 use feedback::ActionFeedback;
+pub(crate) use feedback::shortcut;
 use session::Step;
 pub(super) mod review;
 use review::Pending;
@@ -164,6 +166,8 @@ pub(super) struct Owner {
     dry_run_steps: Vec<Step>,
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
+    /// The action being recorded. Always None while the recorder is off.
+    flight: Option<flight::Attempt>,
 }
 
 impl Owner {
@@ -278,6 +282,74 @@ impl Owner {
             dry_run_steps: Vec::new(),
             last_usage: crate::models::brain::Usage::default(),
             active_step: None,
+            flight: None,
+        }
+    }
+
+    fn flight_begin(&mut self, update: &Update, reply: &Destination) {
+        if let Some(recorder) = flight::active()
+            && !matches!(update, Update::Begin(_) | Update::Delta(_))
+        {
+            let attempt = recorder.begin(
+                update,
+                reply.tool.as_deref(),
+                self.status.generation_id,
+                self.turn_id,
+            );
+            if let Some(unfinished) = self.flight.replace(attempt) {
+                unfinished.abandon();
+            }
+        }
+    }
+
+    fn flight_end(&mut self, result: &Result<ResultMsg, ControlError>) {
+        // A presented review answers its caller early. The action is still open.
+        if self.pending.as_ref().is_some_and(|p| p.pin.is_some()) {
+            return;
+        }
+        if let Some(attempt) = self.flight.take() {
+            attempt.finish(result);
+        }
+    }
+
+    /// A call that never became an attempt, such as one for a stale screen.
+    fn flight_refused(&self, reply: &Destination, result: &Result<ResultMsg, ControlError>) {
+        let Some(recorder) = flight::active().filter(|_| self.turn_refused(reply)) else {
+            return;
+        };
+        let reason = match result {
+            // These messages are fixed strings, unlike most other reasons.
+            Ok(ResultMsg::Nack { reason, .. }) if self.pending.is_none() => reason.as_str(),
+            Err(ControlError::Blocked(_)) => "Session blocked",
+            Err(ControlError::Busy(_)) => "Control busy",
+            Err(ControlError::Desktop(_)) => "Desktop unavailable",
+            Ok(ResultMsg::Failed(_)) => "Refused",
+            _ => return,
+        };
+        recorder.event(
+            "tool_refused",
+            serde_json::json!({"command_id": reply.tool, "reason": reason}),
+        );
+    }
+
+    fn turn_refused(&self, reply: &Destination) -> bool {
+        reply.tool.is_some() && !reply.attempted
+    }
+
+    /// Why the session stopped or took back control.
+    fn flight_pause(&self, cause: &'static str, mut body: serde_json::Value) {
+        let Some(recorder) = flight::active() else {
+            return;
+        };
+        body["input"] = serde_json::json!(cause);
+        match &self.flight {
+            Some(attempt) => {
+                attempt.paused(cause);
+                attempt.event("pause", body);
+            }
+            None => {
+                recorder.event("pause", body);
+            }
         }
     }
 
@@ -981,6 +1053,7 @@ impl Owner {
                     if matches!(pending.update, Update::StillExport) {
                         self.still_notice = Some((StillExportNotice::Reviewing, Instant::now()));
                     }
+                    self.flight_pause("awaiting_review", serde_json::json!({}));
                 });
                 if let Err(error) = &result {
                     self.status.pause_cause = Some(PauseCause::Review(match error {
@@ -1019,9 +1092,11 @@ impl Owner {
                 }
                 let halt = if progress.is_some_and(|progress| self.progress.record(progress)) {
                     self.status.pause_cause = Some(PauseCause::NoProgress);
+                    self.flight_pause("no_progress", serde_json::json!({}));
                     Some(gate::INEFFECTIVE_REASON)
                 } else if self.verify_budget.exhausted(&result) {
                     self.status.pause_cause = Some(PauseCause::NoProgress);
+                    self.flight_pause("verify_budget_exhausted", serde_json::json!({}));
                     Some("Paused after three unsuccessful verifications")
                 } else if matches!(result, Err(ControlError::Desktop(DesktopError::Cancelled))) {
                     Some("Desktop action cancelled")
@@ -1029,6 +1104,8 @@ impl Owner {
                     None
                 };
                 if let Some(reason) = halt {
+                    // Pausing clears the session, but this action has a result.
+                    self.flight_end(&result);
                     self.finalize_active_step(&result);
                     if matches!(result, Ok(ResultMsg::AppliedUnverified { .. } | ResultMsg::Verified(Evidence { verdict: Verdict::Uncertain { .. }, .. }))) {
                         self.record_outcome(CommandOutcome::AppliedUnverified);
@@ -1339,6 +1416,8 @@ impl Owner {
             self.begin_turn();
         }
         if effect(&update) == Effect::ReadOnly {
+            self.flight_begin(&update, &reply);
+            reply.attempted = true;
             self.execute(update, reply, None);
             return;
         }
@@ -1361,6 +1440,7 @@ impl Owner {
         approval: Option<ReviewApproval>,
         mut result: Result<ResultMsg, ControlError>,
     ) {
+        self.flight_end(&result);
         self.finalize_active_step(&result);
         if self.block.is_none() {
             self.flush_dry_run_steps(&result);
@@ -1395,7 +1475,9 @@ impl Owner {
         }
     }
 
-    fn admit(&mut self, mut update: Update, reply: Destination) {
+    fn admit(&mut self, mut update: Update, mut reply: Destination) {
+        self.flight_begin(&update, &reply);
+        reply.attempted = true;
         if !self.permits(&reply.origin) {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;
@@ -1435,7 +1517,7 @@ impl Owner {
         };
         let mut work = self.work_for(&reply);
         let outstanding = self.progress.awaiting_capture();
-        self.job = Some(Box::pin(async move {
+        self.job = Some(Box::pin(flight::scope(self.flight.clone(), async move {
             let mut result = admission.decide(&update, &mut work).await;
             // Settle the previous deferred comparison against this action's
             // pre-frame. Its post-frame must count only toward the current input.
@@ -1446,7 +1528,7 @@ impl Owner {
                 result = Err(error);
             }
             (work, Completion::Admitted(reply, update, result))
-        }));
+        })));
     }
 
     fn execute(
@@ -1473,6 +1555,9 @@ impl Owner {
         }
         let entering = self.status.state != Running;
         self.status.state = Running;
+        if let Some(attempt) = &self.flight {
+            attempt.mark_at("admitted_ms", Instant::now());
+        }
         if effect(&update) == Effect::StillExport {
             let original = approval.as_mut().and_then(|a| a.still_source.take());
             if !self.still_enabled()
@@ -1531,7 +1616,7 @@ impl Owner {
         let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
         let ack = self.ack();
         self.active_command = reply.active_tool();
-        self.job = Some(Box::pin(async move {
+        self.job = Some(Box::pin(flight::scope(self.flight.clone(), async move {
             let mut progress = None;
             let result = async {
                 if let Some((scene, context)) = presentation {
@@ -1552,6 +1637,9 @@ impl Owner {
                 let result = work
                     .execute(update, instant, pin.as_ref(), before.as_mut())
                     .await?;
+                if let (Some(attempt), Some(before)) = (flight::current(), &before) {
+                    attempt.screens(before, work.last.as_ref());
+                }
                 if instant {
                     work.last = None;
                     return Ok(result);
@@ -1612,7 +1700,7 @@ impl Owner {
                 work,
                 Completion::Submitted(reply, approval, progress, result),
             )
-        }));
+        })));
     }
 
     fn annotate(
