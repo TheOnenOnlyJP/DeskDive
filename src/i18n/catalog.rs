@@ -2242,6 +2242,16 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Прямые координаты",
             "Direkte Koordinaten",
         ],
+        RouteUia => [
+            "Windows controls",
+            "Windows 控件",
+            "Windows コントロール",
+            "Windows 컨트롤",
+            "Controles de Windows",
+            "Controles do Windows",
+            "Элементы Windows",
+            "Windows-Steuerelemente",
+        ],
         RouteOs => [
             "Screen diff",
             "屏幕变化",
@@ -2263,7 +2273,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Audio an Planung senden",
         ],
 
-        // Protocol labels in PROVIDER_KINDS order (15)
+        // Protocol labels in PROVIDER_KINDS order (16)
         ProtocolOpenAiCompat => [
             "OpenAI compatible",
             "OpenAI 兼容接口",
@@ -2396,6 +2406,16 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "VLA MessagePack",
             "VLA MessagePack",
             "VLA MessagePack",
+        ],
+        ProtocolUiaJev => [
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
         ],
         ProtocolAggregate => [
             "Aggregate gateway",
@@ -6197,6 +6217,16 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pryamye koordinaty",
             "Direkte Koordinaten",
         ],
+        RouteUia => [
+            "Windows controls",
+            "Windows kongjian",
+            "Windows kontororu",
+            "Windows keonteurol",
+            "Controles de Windows",
+            "Controles do Windows",
+            "Elementy Windows",
+            "Windows-Steuerelemente",
+        ],
         RouteOs => [
             "Screen diff",
             "Pingmu bianhua",
@@ -6350,6 +6380,16 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "VLA MessagePack",
             "VLA MessagePack",
             "VLA MessagePack",
+        ],
+        ProtocolUiaJev => [
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
+            "UI Automation + Jev",
         ],
         ProtocolAggregate => [
             "Aggregate gateway",

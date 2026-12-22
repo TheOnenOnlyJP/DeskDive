@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::{
     config::{AppConfig, ProviderConfig, PublicHttpHeaders, QwenRegion, RoleRoute},
-    models::{BudgetGuard, ModelError, brain::Usage},
+    models::{BudgetGuard, ModelError, brain::Usage, motor::uia},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -122,6 +122,8 @@ pub enum WireProtocol {
     SystemOne,
     LegacyVlx,
     VlaMsgpack,
+    /// Local UI Automation with a remote choice between ambiguous controls.
+    UiaJev,
     Aggregate,
 }
 
@@ -150,6 +152,7 @@ impl WireProtocol {
             "systemone" => Some(Self::SystemOne),
             "legacy-vlx" | "vlx" | "os_then_vlx" => Some(Self::LegacyVlx),
             "vla-msgpack" | "dexter" => Some(Self::VlaMsgpack),
+            "uia-jev" => Some(Self::UiaJev),
             "aggregate" => Some(Self::Aggregate),
             _ => None,
         }
@@ -170,6 +173,7 @@ impl WireProtocol {
             Self::SystemOne => "systemone",
             Self::LegacyVlx => "legacy-vlx",
             Self::VlaMsgpack => "vla-msgpack",
+            Self::UiaJev => "uia-jev",
             Self::Aggregate => "aggregate",
         }
     }
@@ -189,6 +193,7 @@ impl WireProtocol {
             Self::SystemOne => "systemone",
             Self::LegacyVlx => "vlx",
             Self::VlaMsgpack => "vla-msgpack",
+            Self::UiaJev => "uia-jev",
             Self::Aggregate => "aggregate",
         }
     }
@@ -391,6 +396,8 @@ pub enum DecisionPlan {
 #[allow(clippy::large_enum_variant)]
 pub enum MotorPlan {
     Direct,
+    /// Windows UI Automation, without a model or credential.
+    Uia,
     Remote(ResolvedRoute),
 }
 
@@ -468,6 +475,7 @@ impl Catalog {
             // an explicit protocol resolves to LegacyVlx.
             "vlx" | "os_then_vlx" | "systemone" => WireProtocol::LegacyVlx,
             "dexter" | "vla-msgpack" => WireProtocol::VlaMsgpack,
+            "uia-jev" => WireProtocol::UiaJev,
             "aggregate" => WireProtocol::Aggregate,
             _ => {
                 return Err(ModelError::Config(format!(
@@ -495,6 +503,9 @@ impl Catalog {
             ("deepseek" | "deepseek-chat", _) => Some("deepseek-chat"),
             (_, WireProtocol::GeminiLive) => Some("gemini-4-live"),
             (_, WireProtocol::DashScopeRealtime) => Some("qwen3.8-omni-flash-realtime"),
+            (_, WireProtocol::UiaJev) => Some(uia::default_model(
+                provider.endpoint.as_deref().unwrap_or_default(),
+            )),
             _ => None,
         }
     }
@@ -506,7 +517,7 @@ impl Catalog {
             (_, "disabled")
                 | (CapabilityRole::Speech, "passthrough")
                 | (CapabilityRole::Decide, "local")
-                | (CapabilityRole::Motor, "direct")
+                | (CapabilityRole::Motor, "direct" | "uia")
                 | (CapabilityRole::Verify, "os")
         ) {
             return provider.protocol.is_none();
@@ -557,7 +568,7 @@ impl Catalog {
                         CapabilityRole::Brain | CapabilityRole::Decide | CapabilityRole::Verify
                     )
                 }
-                WireProtocol::VlaMsgpack => role == CapabilityRole::Motor,
+                WireProtocol::VlaMsgpack | WireProtocol::UiaJev => role == CapabilityRole::Motor,
                 WireProtocol::Aggregate => matches!(
                     role,
                     CapabilityRole::Speech
@@ -649,6 +660,7 @@ impl Catalog {
             CapabilityRole::Motor => matches!(
                 kind,
                 "openai-grounding"
+                    | "uia-jev"
                     | "vla-msgpack"
                     | "dexter"
                     | "openai-compat"
@@ -826,6 +838,7 @@ pub(crate) fn resolve_endpoint(
             Some("http://127.0.0.1:8000/v1/systemone")
         }
         (_, WireProtocol::VlaMsgpack) => Some("ws://127.0.0.1:8765/ws"),
+        (_, WireProtocol::UiaJev) => Some(uia::DEFAULT_ENDPOINT),
         (_, WireProtocol::OpenAiRealtime) => Some("wss://api.openai.com/v1/realtime"),
         (
             EnginePresetId::OpenAi | EnginePresetId::OpenAiCompat,
@@ -939,6 +952,7 @@ fn default_env_var(
             Some("DESKDIVE_ROUTER_KEY")
         }
         (EnginePresetId::OpenCodeSystemOne, _) => Some("OPENCODE_API_KEY"),
+        (_, WireProtocol::UiaJev) => uia::default_key(endpoint.as_str()),
         (
             _,
             WireProtocol::OpenAiChat
@@ -984,6 +998,10 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
         WireProtocol::VlaMsgpack => Capabilities {
             grounding: true,
             continuous_motor: true,
+            ..Capabilities::default()
+        },
+        WireProtocol::UiaJev => Capabilities {
+            grounding: true,
             ..Capabilities::default()
         },
         WireProtocol::LegacyVlx => Capabilities {
@@ -1185,7 +1203,12 @@ impl RoutePlan {
                 reject_override(&app.routing.motor)?;
                 MotorPlan::Direct
             }
+            "uia" => {
+                reject_override(&app.routing.motor)?;
+                MotorPlan::Uia
+            }
             name if is_builtin_kind(name, "direct") => MotorPlan::Direct,
+            name if is_builtin_kind(name, "uia") => MotorPlan::Uia,
             _ => MotorPlan::Remote(resolve_named(CapabilityRole::Motor, &app.routing.motor)?),
         };
         let verify = match app.routing.verify.provider() {

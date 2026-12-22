@@ -16,7 +16,7 @@ thinking = false
 speech = "disabled"
 brain = { provider = "shared", model = "deepseek-chat" }
 decide = "local"
-motor = "direct"
+motor = "direct"  # On Windows, "uia" clicks named controls without a model.
 verify = { provider = "shared", model = "deepseek-reasoner" }
 
 [control]
@@ -117,6 +117,11 @@ share_annotations = false
 # kind = "openai-grounding"
 # endpoint = "http://127.0.0.1:8001/v1"
 # model = "<your-grounding-model>"
+
+# Windows controls by name, with Jev choosing between similar ones:
+# [providers.jev]
+# kind = "uia-jev"
+# api_key_env = "TYPESAFE_API_KEY"
 
 # Local Dexter VLA motor worker:
 # [providers.dexter]

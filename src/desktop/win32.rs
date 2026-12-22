@@ -28,6 +28,7 @@ use windows_sys::{
 };
 
 use super::*;
+pub(crate) use focus::{is_window_cloaked, window_process_name};
 use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{ReviewScrollHit, is_own_input, take_overlay_press, take_overlay_wheel};
 
@@ -222,7 +223,7 @@ fn probe_exclusion() -> bool {
     }
 }
 
-fn window_class(hwnd: HWND) -> Option<String> {
+pub(crate) fn window_class(hwnd: HWND) -> Option<String> {
     let mut class = [0; 256];
     let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
     (len > 0).then(|| String::from_utf16_lossy(&class[..len as usize]))

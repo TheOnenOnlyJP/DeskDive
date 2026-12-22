@@ -13,7 +13,7 @@ DeskDive separates desktop automation into five independent roles under `[routin
 | `speech` | Turns voice into text or forwards realtime audio | `"disabled"` (or `"passthrough"` for realtime voice+screen models) |
 | `brain` | Reads the goal and screenshot, plans the next step | **Required for standalone `deskdive run`** |
 | `decide` | Fast yes/no/choice guardrails (addressability, risk checks) | `"local"` (built-in deterministic rules) |
-| `motor` | Translates a target into pointer coordinates | `"direct"` (direct coordinates, zero CUDA) |
+| `motor` | Translates a target into pointer coordinates | `"direct"` (direct coordinates, zero CUDA) or, on Windows, `"uia"` (named controls, no model) |
 | `verify` | Checks whether an action changed the expected screen/window state | `"os"` (instant OS predicate checks, zero CUDA) |
 
 You can reuse one provider across multiple roles and override `model` per role, just like the default template in `deskdive.example.toml`:
@@ -71,6 +71,34 @@ deskdive credential list
 ```
 
 Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you explicitly set `api_key_env` or `credential_name`.
+
+## Clicking controls by name on Windows (`motor = "uia"`)
+
+With `motor = "direct"`, the Brain supplies coordinates. Some models round them to two decimals, which is 51 pixels on a 5120-pixel-wide display. With `motor = "uia"`, the Brain names the control and DeskDive finds its physical rectangle through Windows UI Automation, without a model, API key, or network request:
+
+```toml
+[routing]
+motor = "uia"
+```
+
+- A scan takes up to 180 ms and covers every visible window on the captured displays, so side-by-side applications both work. The active window wins a tie. Add the application to choose the other one: "Save in Notepad".
+- Covered, disabled, off-screen, and password controls are never candidates.
+- Equally good matches are not guessed. They go to the `decide` role and fail with `Ambiguous motor target` if it cannot separate them.
+- Canvas content, games, and windows running as administrator expose no controls. Use `"direct"` or a visual grounding model for those.
+
+Optionally, let [Jev](https://docs.typesafe.ai) choose when names alone do not identify one control:
+
+```toml
+[providers.jev]
+kind = "uia-jev"
+# Defaults: https://api.typesafe.ai/v1/systemone, jev-1.16.0, TYPESAFE_API_KEY.
+# For OpenRouter, set endpoint = "https://openrouter.ai/api/v1/decisions" (OPENROUTER_API_KEY).
+
+[routing]
+motor = "jev"
+```
+
+Exact, unique names still resolve locally. Otherwise the request sends your phrase plus the names, types, positions, window titles, and application names of up to 254 controls. These can include list entries such as message subjects. Screenshots, static page text, and field values are never sent. DeskDive clicks the choice only at a confidence of 0.70 or higher, and falls back to local matching if the request fails or the key is missing.
 
 ## Execution modes, pacing, and HUD settings
 

@@ -15,6 +15,9 @@ use crate::desktop::{NormPoint, Observation, Rect};
 mod dexter;
 pub mod grounding;
 pub(crate) mod telemetry;
+pub(in crate::models) mod uia;
+#[cfg(target_os = "windows")]
+mod uia_win32;
 pub(super) mod vision;
 
 /// A query can also specify absolute desktop pixels as `{"bounds": Rect}`,
@@ -29,11 +32,18 @@ pub(super) fn bind(
     billing: Billing,
 ) -> Result<Arc<dyn Motor>, ModelError> {
     match profile.adapter.as_str() {
-        "direct" => Ok(Arc::new(Grounder(None))),
-        "openai-grounding" => Ok(Arc::new(Grounder(Some(Arc::new(grounding::Client {
+        "direct" => Ok(Arc::new(Grounder::Explicit)),
+        "uia" => Ok(Arc::new(Grounder::Uia(Arc::new(uia::Locator::new(None)?)))),
+        "uia-jev" => {
+            let jev = uia::Jev::new(profile, api_key, billing)?;
+            Ok(Arc::new(Grounder::Uia(Arc::new(uia::Locator::new(Some(
+                jev,
+            ))?))))
+        }
+        "openai-grounding" => Ok(Arc::new(Grounder::Vision(Arc::new(grounding::Client {
             http: vision::Http::chat(profile, api_key)?.with_billing(billing),
             cache: Default::default(),
-        }))))),
+        })))),
         "vla-msgpack" => Ok(Arc::new(dexter::Dexter::new(profile, api_key, billing)?)),
         other => Err(ModelError::Config(format!(
             "Unknown motor adapter: {other}"
@@ -72,7 +82,11 @@ fn valid_point(point: NormPoint) -> bool {
 }
 
 #[derive(Clone)]
-struct Grounder(Option<Arc<grounding::Client>>);
+enum Grounder {
+    Explicit,
+    Vision(Arc<grounding::Client>),
+    Uia(Arc<uia::Locator>),
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,13 +174,20 @@ impl Grounder {
                     point,
                     bounds,
                 }
-            } else if let (Some(client), Target::Query(query)) = (&self.0, target) {
-                let Some(location) = grounding::locate(ctx, client, &obs, &query).await? else {
+            } else {
+                let location = match (self, target) {
+                    (Self::Vision(client), Target::Query(query)) => {
+                        grounding::locate(ctx, client, &obs, &query).await?
+                    }
+                    (Self::Uia(locator), Target::Query(query)) => {
+                        locator.locate(ctx, &obs, &query).await?
+                    }
+                    _ => None,
+                };
+                let Some(location) = location else {
                     return Ok(missing());
                 };
                 location
-            } else {
-                return Ok(missing());
             };
             events.push(event);
         }
@@ -185,12 +206,14 @@ impl Motor for Grounder {
         observations: Input<Observation>,
     ) -> Output<MotorEvent> {
         telemetry::record(|trace| {
-            trace.adapter = Some(if self.0.is_some() {
-                "openai-grounding"
-            } else {
-                "direct"
-            });
-            trace.model = self.0.as_ref().and_then(|client| client.http.model.clone());
+            (trace.adapter, trace.model) = match self {
+                Self::Explicit => (Some("direct"), None),
+                Self::Vision(client) => (Some("openai-grounding"), client.http.model.clone()),
+                Self::Uia(locator) => match &locator.jev {
+                    None => (Some("uia"), None),
+                    Some(jev) => (Some("uia-jev"), Some(jev.model.clone())),
+                },
+            };
         });
         let grounder = self.clone();
         stream::once(async move {

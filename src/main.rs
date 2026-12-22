@@ -183,6 +183,12 @@ fn configure_host_roles(
         match store.resolve(&provider) {
             Ok(_) => continue,
             Err(ModelError::MissingEnv { .. }) => {
+                // Matching local controls never needed the credential.
+                let fallback = if provider.kind == "uia-jev" {
+                    "uia"
+                } else {
+                    fallback
+                };
                 tracing::warn!(
                     role,
                     fallback,

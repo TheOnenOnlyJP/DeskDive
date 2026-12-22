@@ -92,6 +92,20 @@ impl Rect {
         })
     }
 
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        if !self.contains(x, y) || !other.contains(x, y) {
+            return None;
+        }
+        Some(Self {
+            x,
+            y,
+            width: (self.width - x.abs_diff(self.x)).min(other.width - x.abs_diff(other.x)),
+            height: (self.height - y.abs_diff(self.y)).min(other.height - y.abs_diff(other.y)),
+        })
+    }
+
     pub fn contains(self, x: i32, y: i32) -> bool {
         x >= self.x
             && y >= self.y

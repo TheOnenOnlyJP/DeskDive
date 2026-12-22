@@ -572,7 +572,7 @@ fn reference(name: &str, env: bool) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub const PROVIDER_KINDS: [&str; 15] = [
+pub const PROVIDER_KINDS: [&str; 16] = [
     "openai-compat",
     "openai-responses",
     "anthropic",
@@ -587,6 +587,7 @@ pub const PROVIDER_KINDS: [&str; 15] = [
     "openai-transcribe",
     "openai-grounding",
     "vla-msgpack",
+    "uia-jev",
     "aggregate",
 ];
 
@@ -983,7 +984,7 @@ impl AppConfig {
             (_, "disabled")
                 | ("speech", "passthrough")
                 | ("decide", "local")
-                | ("motor", "direct")
+                | ("motor", "direct" | "uia")
                 | ("verify", "os")
         ) {
             return match route {
@@ -1006,7 +1007,7 @@ impl AppConfig {
                 (_, "disabled")
                     | ("speech", "passthrough")
                     | ("decide", "local")
-                    | ("motor", "direct")
+                    | ("motor", "direct" | "uia")
                     | ("verify", "os")
             )
         {

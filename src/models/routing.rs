@@ -91,7 +91,7 @@ impl RoutingConfig {
 
     fn profile(&self, name: &str) -> Result<ProfileConfig, ModelError> {
         match name {
-            "disabled" | "passthrough" | "direct" | "os" => Ok(ProfileConfig::new(name)),
+            "disabled" | "passthrough" | "direct" | "uia" | "os" => Ok(ProfileConfig::new(name)),
             _ => self
                 .profiles
                 .get(name)
@@ -160,6 +160,10 @@ impl ProfileConfig {
         if self.adapter == "ollama" {
             return super::catalog::ollama_cloud_key(self.endpoint.as_deref()?);
         }
+        if self.adapter == "uia-jev" {
+            let endpoint = self.endpoint.as_deref();
+            return motor::uia::default_key(endpoint.unwrap_or(motor::uia::DEFAULT_ENDPOINT));
+        }
         if self.adapter != "aggregate"
             && self.endpoint.as_deref().is_some_and(|endpoint| {
                 Url::parse(endpoint).is_ok_and(|url| super::catalog::is_local_host(&url))
@@ -220,6 +224,7 @@ impl ProfileConfig {
                 "sglang-omni" => Some("http://127.0.0.1:30000/v1"),
                 "ollama" => Some("http://127.0.0.1:11434"),
                 "vla-msgpack" => Some("ws://127.0.0.1:8765/ws"),
+                "uia-jev" => Some(motor::uia::DEFAULT_ENDPOINT),
                 "vlx" | "systemone" | "os_then_vlx" => Some("http://127.0.0.1:8000/v1/systemone"),
                 _ => None,
             })
@@ -644,6 +649,7 @@ impl super::RoutePlan {
         };
         let motor = match &self.motor {
             MotorPlan::Direct => Selected::builtin("direct"),
+            MotorPlan::Uia => Selected::builtin("uia"),
             MotorPlan::Remote(r) => select(r)?,
         };
         let local = LocalDecider {
@@ -731,7 +737,7 @@ fn assemble_bundle(
     let motor_profile = motor_route.for_role("openai-grounding")?;
     let motor_mode = match motor_profile.adapter.as_str() {
         "direct" => brain::MotorMode::Direct,
-        "openai-grounding" | "vla-msgpack" => brain::MotorMode::Grounded,
+        "openai-grounding" | "vla-msgpack" | "uia" | "uia-jev" => brain::MotorMode::Grounded,
         _ => brain::MotorMode::Unspecified,
     };
     let speech: Arc<dyn super::Speech> = match &speech_route.gateway {

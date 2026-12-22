@@ -355,6 +355,7 @@ msg_keys! {
     RouteDisabled,
     RouteLocal,
     RouteDirect,
+    RouteUia,
     RouteOs,
     RoutePassthrough,
     // Protocol labels in PROVIDER_KINDS order
@@ -373,6 +374,7 @@ msg_keys! {
     ProtocolOpenAiTranscribe,
     ProtocolOpenAiGrounding,
     ProtocolVlaMsgpack,
+    ProtocolUiaJev,
     ProtocolAggregate,
     // Probe, diagnostics and human management results
     ProbeTest,
@@ -615,9 +617,9 @@ mod tests {
     }
 
     #[test]
-    fn all_419_keys_have_clean_translations_and_ascii_fallbacks() {
+    fn all_421_keys_have_clean_translations_and_ascii_fallbacks() {
         assert_eq!(Locale::ALL.len(), 8);
-        assert_eq!(MsgKey::ALL.len(), 419);
+        assert_eq!(MsgKey::ALL.len(), 421);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

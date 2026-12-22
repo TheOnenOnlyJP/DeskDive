@@ -98,7 +98,10 @@ fn valid_provider_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        && !matches!(name, "disabled" | "passthrough" | "local" | "direct" | "os")
+        && !matches!(
+            name,
+            "disabled" | "passthrough" | "local" | "direct" | "uia" | "os"
+        )
         && !looks_secret(name)
 }
 

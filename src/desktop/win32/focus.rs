@@ -33,7 +33,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     let hr = unsafe {
         DwmGetWindowAttribute(
@@ -46,7 +46,7 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     hr == 0 && cloaked != 0
 }
 
-fn window_process_name(hwnd: HWND) -> Option<String> {
+pub(crate) fn window_process_name(hwnd: HWND) -> Option<String> {
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);

@@ -1819,13 +1819,14 @@ async fn target_guidance_follows_the_selected_motor() {
     "#
     ))
     .unwrap();
-    for (motor, expected) in [
+    let uia = cfg!(windows).then_some(("uia", "A grounding model locates the target"));
+    for (motor, expected) in uia.into_iter().chain([
         ("direct", "Text grounding is unavailable"),
         ("vision", "A grounding model locates the target"),
         ("vla", "A grounding model locates the target"),
         ("gateway", "only with a grounding model"),
         ("standalone", "only with a grounding model"),
-    ] {
+    ]) {
         let brain = if motor == "standalone" {
             deskdive::models::brain::build(&config.profiles["chat"], None).unwrap()
         } else {

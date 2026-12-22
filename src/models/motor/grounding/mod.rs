@@ -64,18 +64,19 @@ struct ScopedQuery {
     roi: Rect,
 }
 
-fn intersection(a: Rect, b: Rect) -> Option<Rect> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    if !a.contains(x, y) || !b.contains(x, y) {
-        return None;
+/// Split an optional `{"query": "...", "roi": Rect}` into its label and region.
+pub(super) fn scoped(query: &str) -> Result<(String, Option<Rect>), ModelError> {
+    let scoped = query
+        .trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<ScopedQuery>(query))
+        .transpose()
+        .map_err(|_| ModelError::Config("Invalid scoped query".into()))?;
+    let label = scoped.as_ref().map_or(query, |q| &q.query).trim();
+    if label.is_empty() {
+        return Err(ModelError::Config("Empty grounding query".into()));
     }
-    Some(Rect {
-        x,
-        y,
-        width: (a.width - x.abs_diff(a.x)).min(b.width - x.abs_diff(b.x)),
-        height: (a.height - y.abs_diff(a.y)).min(b.height - y.abs_diff(b.y)),
-    })
+    Ok((label.to_owned(), scoped.map(|q| q.roi)))
 }
 
 pub(super) async fn locate(
@@ -84,20 +85,12 @@ pub(super) async fn locate(
     obs: &Observation,
     query: &str,
 ) -> Result<Option<MotorEvent>, ModelError> {
-    let scoped = query
-        .trim_start()
-        .starts_with('{')
-        .then(|| serde_json::from_str::<ScopedQuery>(query))
-        .transpose()
-        .map_err(|_| ModelError::Config("Invalid scoped query".into()))?;
-    let query = scoped.as_ref().map_or(query, |q| &q.query).trim();
-    if query.is_empty() {
-        return Err(ModelError::Config("Empty grounding query".into()));
-    }
-    let roi = if let Some(scope) = &scoped {
-        scope.roi
+    let (query, scope) = scoped(query)?;
+    let query = query.as_str();
+    let roi = if let Some(scope) = scope {
+        scope
     } else if let Some(window) = obs.active_window.as_ref().and_then(|w| w.bounds) {
-        let Some(visible) = intersection(window, obs.bounds) else {
+        let Some(visible) = window.intersection(obs.bounds) else {
             return Ok(None);
         };
         visible

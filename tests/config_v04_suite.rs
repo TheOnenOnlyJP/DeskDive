@@ -1094,3 +1094,70 @@ fn generic_protocols_require_explicit_model_while_legacy_v03_migrates() {
     let app = AppConfig::from_toml_str(&migrated.toml).unwrap();
     assert_eq!(app.providers["local"].model.as_deref(), Some("qwen3:8b"));
 }
+
+#[test]
+fn uia_motors_resolve_without_a_model_and_only_ground_the_motor_role() {
+    use deskdive::models::{
+        Catalog, CredentialRef, DisclosureTier, MotorPlan, RoutePlan, WireProtocol,
+        routing::build_models_for_app,
+    };
+
+    let parse = |source: &str| AppConfig::from_toml_str(&format!("version = 1\n{source}"));
+    let plan = |source: &str| {
+        RoutePlan::resolve(&parse(source).unwrap(), &Catalog::builtin())
+            .unwrap()
+            .motor
+    };
+    let builtin = "[routing]\nmotor = 'uia'";
+    assert_eq!(plan(builtin), MotorPlan::Uia);
+    assert_eq!(
+        plan("[routing]\nmotor = 'local'\n[providers.local]\nkind = 'uia'"),
+        MotorPlan::Uia
+    );
+    assert!(parse("[routing]\nmotor = {provider = 'uia', model = 'x'}").is_err());
+    for role in ["brain", "speech", "decide", "verify"] {
+        assert!(parse(&format!("[routing]\n{role} = 'uia'")).is_err());
+        let jev = format!("[routing]\n{role} = 'jev'\n[providers.jev]\nkind = 'uia-jev'");
+        assert!(parse(&jev).is_err(), "{role}");
+    }
+
+    let jev = "[routing]\nmotor = 'jev'\n[providers.jev]\nkind = 'uia-jev'\n";
+    for (extra, endpoint, model, key) in [
+        (
+            "",
+            "https://api.typesafe.ai/v1/systemone",
+            "jev-1.16.0",
+            Some("TYPESAFE_API_KEY"),
+        ),
+        (
+            "endpoint = 'https://openrouter.ai/api/v1/decisions'",
+            "https://openrouter.ai/api/v1/decisions",
+            "typesafe/jev-1.16",
+            Some("OPENROUTER_API_KEY"),
+        ),
+        (
+            "endpoint = 'https://jev.example.com/v1'\nmodel = 'pinned'",
+            "https://jev.example.com/v1",
+            "pinned",
+            None,
+        ),
+    ] {
+        let MotorPlan::Remote(route) = plan(&format!("{jev}{extra}")) else {
+            panic!()
+        };
+        assert_eq!(route.protocol, WireProtocol::UiaJev);
+        assert_eq!(route.endpoint.as_str(), endpoint);
+        assert_eq!(route.model.as_deref(), Some(model));
+        assert_eq!(route.disclosure, DisclosureTier::Cloud);
+        assert_eq!(
+            route.credential,
+            key.map_or(CredentialRef::Keyless, |k| CredentialRef::EnvVar(k.into()))
+        );
+    }
+
+    // Binding needs the native API, but never a credential.
+    let dir = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(dir.path().join("env"));
+    let bound = build_models_for_app(&parse(builtin).unwrap(), &store);
+    assert_eq!(bound.is_ok(), cfg!(windows));
+}

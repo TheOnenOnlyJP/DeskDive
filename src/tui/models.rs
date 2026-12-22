@@ -68,6 +68,7 @@ fn builtin(name: &str) -> Option<K> {
         "disabled" => K::RouteDisabled,
         "local" => K::RouteLocal,
         "direct" => K::RouteDirect,
+        "uia" => K::RouteUia,
         "os" => K::RouteOs,
         "passthrough" => K::RoutePassthrough,
         _ => return None,
@@ -79,6 +80,7 @@ fn provider_name(name: &str, ui: Ui) -> String {
 fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
     let mut names = match role {
         Role::Brain | Role::Speech => vec!["disabled"],
+        Role::Motor if cfg!(target_os = "windows") => vec!["direct", "uia"],
         Role::Motor => vec!["direct"],
         Role::Verify => vec!["os", "disabled"],
         Role::Decide => vec!["local", "disabled"],
@@ -128,6 +130,7 @@ pub(super) fn protocol(kind: &str, ui: Ui) -> String {
         K::ProtocolOpenAiTranscribe,
         K::ProtocolOpenAiGrounding,
         K::ProtocolVlaMsgpack,
+        K::ProtocolUiaJev,
         K::ProtocolAggregate,
     ];
     if kind == REALTIME {
