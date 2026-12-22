@@ -42,6 +42,15 @@ share_annotations = false
 # [screenshots]
 # dir = "/path/to/saved-stills"
 
+# Record what each action saw, chose and hit, for `deskdive flight report`.
+# Stays on this computer. It includes recognized speech and control names.
+# [flight]
+# enabled = true
+# save_images = true
+# max_bytes = 524288000
+# retention_days = 7
+# denylist = ["1password", "bitwarden"]  # replaces the default list
+
 # --- Optional provider templates (uncomment and select in [routing]) ---
 
 # Gemini Live (voice + screen): set speech = "passthrough", brain = "live".

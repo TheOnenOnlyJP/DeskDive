@@ -33,6 +33,7 @@ Every command accepts `--json` for scripting and agent callers, plus `--config <
 | **Local ACP uplinks** | `deskdive uplink list\|prompt\|cancel\|steer\|progress` | List auto-detected local ACP CLI agents, send jobs, steer active jobs, inspect cursor-based progress, or cancel running work. |
 | **Memory & diagnostics** | `deskdive memory list\|add\|forget\|edit\|reload`<br>`deskdive self-check`<br>`deskdive doctor [--all-routes] [--auth]` | Manage private persistent memory, test local capture/HUD/input monitoring, and check environment health. |
 | **Records & benchmarks** | `deskdive usage [--days N]`<br>`deskdive history [--days N]`<br>`deskdive bench --output <DIR> [--gui]`<br>`deskdive register [--overwrite]` | Summarize token usage and cost, list recorded runs, benchmark capture/models, or register KWin Wayland desktop authorization. |
+| **Click diagnostics** | `deskdive uia-probe <QUERY> [--foreground APP] [--repeat N] [--hit-test]`<br>`deskdive flight report [SESSION] [--last N]`<br>`deskdive flight fixture <EVENT> --expect <LABEL> [--out FILE]` | Look up a Windows control by name without clicking it, explain recorded actions by failure class, or export a recorded scan as an anonymous test case. Recording needs [`[flight]`](configuration.md). |
 
 > **Note**: Changing and persisting UI/pacing preferences (`locale`, `hud_style`, `hud_anchor`, `skin`, `execution_mode`, `pacing`) is currently done in `deskdive ui` (`4 System`) or by editing `deskdive.toml`. CLI flags apply per invocation.
 

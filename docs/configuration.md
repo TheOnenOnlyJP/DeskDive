@@ -128,7 +128,16 @@ Under `[ui]`:
 Under `[screenshots]`:
 - Still Export is off by default. Set `dir` to a local directory to let the Brain request `save_screenshot` in `"standard"` or `"step_confirm"`. Each save shows a local notice. In `"step_confirm"`, you must approve each save. At most one original pre-action or reviewed frame can be saved per turn. File paths and image bytes stay out of model feedback and memory.
 
-These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`. Changing `[control]` opt-ins or `[screenshots]` directories applies to new sessions or after restarting the daemon.
+Under `[flight]` (local diagnostics, off by default):
+- `enabled`: `true` records each session under `~/.config/deskdive/flight/<session>/`, so that a missed click can be explained with `deskdive flight report`. `events.jsonl` is written line by line and can be followed while DeskDive runs. Restart the daemon after changing it. Nothing is uploaded.
+- `save_images`: `true` by default. Keeps the exact JPEG of each Gemini Live upload and crops of up to 960x640 pixels around each target, before and after the action.
+- `max_bytes`: `524288000` (500 MiB) by default, across all sessions. The oldest sessions go first, then the oldest images of the running one.
+- `retention_days`: `7` by default. Say "flag that" or "bookmark that" to mark the previous action. Flagged sessions are kept until you delete them.
+- `denylist`: parts of application names or window titles. While a match is visible, no image is saved, and its control names are replaced.
+
+Recordings contain more than the usage history: recognized speech, the control labels you asked for, window titles, and the names of controls on the screen. Text that DeskDive types is stored only as a length, but if you dictate it, the recognized speech contains it. Password fields are never named. They are blacked out in crops, and images of that turn are withheld or deleted. They can only be found by a UI Automation scan, so `motor = "uia"` is needed for this protection. API keys, headers and audio are never recorded.
+
+These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`. Changing `[control]` opt-ins or `[flight]` settings and `[screenshots]` directories applies to new sessions or after restarting the daemon.
 
 ## Optional local recording, watch, EOT, and provider metadata
 
