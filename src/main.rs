@@ -8,10 +8,10 @@ use clap::{CommandFactory, Parser};
 use deskdive::{
     audio, bench,
     cli::{
-        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, bare_command, dispatch_config,
-        dispatch_credentials, dispatch_management, dispatch_provider, dispatch_record,
-        dispatch_session, dispatch_uplink, ipc_error_exit, ipc_output, machine_error,
-        print_result_localized,
+        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, FlightCommand, bare_command,
+        dispatch_config, dispatch_credentials, dispatch_management, dispatch_provider,
+        dispatch_record, dispatch_session, dispatch_uplink, ipc_error_exit, ipc_output,
+        machine_error, print_result_localized,
     },
     config::{AppConfig, CredentialsStore, EnvFileStore, MemoryStore, default_config_dir},
     control::{self, ControlHandle, ControlRuntime, DesktopClaim, ExecutionMode},
@@ -853,6 +853,21 @@ fn record_error(cli: &Cli, code: &str, message: &str) -> Result<(), Error> {
     }))
 }
 
+fn print_text(
+    value: &serde_json::Value,
+    json: bool,
+    text: impl FnOnce(&serde_json::Value) -> String,
+) -> Result<(), Error> {
+    let mut out = io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, value)?;
+        writeln!(out)?;
+    } else {
+        write!(out, "{}", text(value))?;
+    }
+    Ok(())
+}
+
 async fn execute(mut cli: Cli) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     let requested_session = cli.session.map(|s| match s {
@@ -920,6 +935,43 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 hud_locale,
             )?;
             return Ok(());
+        }
+        Some(Command::UiaProbe {
+            query,
+            foreground,
+            repeat,
+            hit_test,
+        }) => {
+            let report =
+                flight::commands::uia_probe(&query, foreground, repeat.into(), hit_test).await?;
+            return print_text(&report, cli.json, flight::commands::probe_text);
+        }
+        Some(Command::Flight(FlightCommand::Report { session, last })) => {
+            let report = flight::commands::report(session.as_deref(), last)?;
+            return print_text(&report, cli.json, flight::commands::report_text);
+        }
+        Some(Command::Flight(FlightCommand::Fixture {
+            event_id,
+            session,
+            expect,
+            out,
+        })) => {
+            let written =
+                flight::commands::fixture(&event_id, session.as_deref(), &expect, out.as_deref())?;
+            return print_text(&written, cli.json, |written| {
+                let mut text = written["fixture"].as_str().unwrap_or_default().to_owned();
+                eprintln!(
+                    "Words kept from the query: {}. Everything else is made up.",
+                    written["kept_words"]
+                );
+                if written["passes"] == false {
+                    eprintln!("The matcher does not choose this control yet, so the case fails.");
+                }
+                if let Some(path) = written["path"].as_str() {
+                    text = format!("Wrote {path}\n");
+                }
+                text
+            });
         }
         command => cli.command = command,
     }

@@ -130,6 +130,27 @@ pub enum Command {
     },
     /// Check capture, HUD and input monitoring locally.
     SelfCheck,
+    /// Look up a control by name as `motor = "uia"` would, without clicking (Windows).
+    ///
+    /// Prints the ranking with every part of each score, the controls that were
+    /// left out and the state of each window. Works next to a running daemon.
+    #[command(after_help = examples!("uia-probe \"Save button in Notepad\"", "uia-probe \"Start button\" --json --repeat 3", "uia-probe Save --foreground notepad --hit-test"))]
+    UiaProbe {
+        /// The control as the Brain would name it.
+        query: String,
+        /// Rank as if this application were active instead of the terminal.
+        #[arg(long, value_name = "APP")]
+        foreground: Option<String>,
+        /// Scan this many times. The first run is cold.
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=100))]
+        repeat: u16,
+        /// Ask Windows what is at the chosen pixel. The pointer does not move.
+        #[arg(long)]
+        hit_test: bool,
+    },
+    /// Explain actions saved by the flight recorder ([flight] in deskdive.toml).
+    #[command(subcommand)]
+    Flight(FlightCommand),
     /// Start an interactive session. Type quit or press Escape twice to stop.
     ///
     /// With no configuration file, voice uses Gemini Live when available.
@@ -336,6 +357,34 @@ pub enum RecordCommand {
     #[command(about = I18nCatalog::detect().text(MsgKey::CliStatus))]
     Status,
 }
+#[derive(Subcommand)]
+pub enum FlightCommand {
+    /// List each action with its outcome and count the failure classes.
+    #[command(after_help = examples!("flight report", "flight report --last 20", "flight report --json | jq .classes"))]
+    Report {
+        /// Session name or a unique part of it. Defaults to the most recent one.
+        session: Option<String>,
+        /// Only the last N actions.
+        #[arg(long, value_name = "N")]
+        last: Option<usize>,
+    },
+    /// Export a recorded scan as an anonymous regression case for the matcher.
+    #[command(after_help = examples!("flight fixture 42 --expect \"Save\" --out src/models/motor/uia/fixtures/save.json"))]
+    Fixture {
+        /// Event number from `flight report`.
+        event_id: String,
+        /// Session name or a unique part of it. Defaults to the most recent one.
+        #[arg(long)]
+        session: Option<String>,
+        /// Name of the control that should be chosen, or `none`.
+        #[arg(long, value_name = "LABEL")]
+        expect: String,
+        /// Write to this new file instead of standard output.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+}
+
 #[derive(Subcommand, Default)]
 pub enum UplinkCommand {
     #[default]
