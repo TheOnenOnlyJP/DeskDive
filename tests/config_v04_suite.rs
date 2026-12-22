@@ -103,7 +103,7 @@ fn screenshots_only_v1_preserves_the_directory_across_serialization_and_edits() 
     assert_eq!(app.routing, Default::default());
     assert_eq!(app.screenshots.dir, Some("stills".into()));
     let saved = serde_json::to_value(&app).unwrap();
-    assert_eq!(saved.as_object().unwrap().len(), 10);
+    assert_eq!(saved.as_object().unwrap().len(), 11);
     assert_eq!(saved["screenshots"]["dir"], "stills");
     assert_eq!(
         AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),

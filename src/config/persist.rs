@@ -554,6 +554,59 @@ mod tests {
     }
 
     #[test]
+    fn flight_settings_round_trip_and_survive_other_edits() {
+        use crate::config::FlightSettings;
+
+        let app = AppConfig::from_toml_str("version = 1").unwrap();
+        assert_eq!(app.flight, FlightSettings::default());
+        assert!(!app.flight.enabled);
+        // The section alone selects the current format.
+        let mut app = AppConfig::from_toml_str("[flight]\nenabled = true").unwrap();
+        assert!(app.flight.enabled && app.flight.save_images);
+        assert_eq!(app.flight.max_bytes, 524_288_000);
+        app.flight.denylist = vec!["Ledger Live".into()];
+        app.flight.retention_days = 2;
+        let saved = toml::to_string(&app).unwrap();
+        assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+        for field in [
+            "max_bytes = 0",
+            "max_bytes = -1",
+            "retention_days = 0",
+            "denylist = [' ']",
+            "enable = true",
+        ] {
+            let source = format!("[flight]\n{field}");
+            assert!(AppConfig::from_toml_str(&source).is_err(), "{field}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let section = "[flight]\nenabled = true # tuning clicks\nretention_days = 3\n";
+        fs::write(&path, format!("version = 1\n{section}")).unwrap();
+        save_runtime_settings_patch(
+            &path,
+            &RuntimeSettingsPatch {
+                motion_trail: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        save_model_edit(
+            &path,
+            ModelEdit::Bind {
+                role: "brain".into(),
+                route: "disabled".into(),
+            },
+        )
+        .unwrap();
+        save_recording_settings(&path, &RecordingSettings::default()).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(section));
+        let app = AppConfig::from_file(&path).unwrap();
+        assert!(app.flight.enabled && app.ui.motion_trail);
+        assert_eq!(app.flight.retention_days, 3);
+    }
+
+    #[test]
     fn recording_settings_save_preserves_comments_and_removes_cleared_options() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

@@ -98,6 +98,8 @@ pub struct AppConfig {
     pub watch: WatchConfig,
     #[serde(default)]
     pub uplinks: BTreeMap<String, UplinkConfig>,
+    #[serde(default)]
+    pub flight: FlightSettings,
 }
 
 impl Default for AppConfig {
@@ -113,6 +115,7 @@ impl Default for AppConfig {
             screenshots: ScreenshotSettings::default(),
             watch: WatchConfig::default(),
             uplinks: BTreeMap::new(),
+            flight: FlightSettings::default(),
         }
     }
 }
@@ -481,6 +484,44 @@ impl RecordingSettings {
     }
 }
 
+/// Local, opt-in recording of what each action saw, chose and hit.
+/// Nothing here is uploaded. See `docs/configuration.md`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlightSettings {
+    pub enabled: bool,
+    /// Keep the exact JPEG sent to the Brain and native crops around each target.
+    pub save_images: bool,
+    /// Limit across all sessions. The oldest data goes first.
+    pub max_bytes: u64,
+    pub retention_days: u32,
+    /// Case-insensitive parts of an application name or window title. A visible
+    /// match suppresses images and control names.
+    pub denylist: Vec<String>,
+}
+
+impl Default for FlightSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            save_images: true,
+            max_bytes: 500 * 1024 * 1024,
+            retention_days: 7,
+            denylist: [
+                "1password",
+                "bitwarden",
+                "keepass",
+                "keepassxc",
+                "dashlane",
+                "credential manager",
+                "windows security",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UplinkKind {
@@ -829,6 +870,7 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             "screenshots",
             "watch",
             "uplinks",
+            "flight",
         ]
         .iter()
         .any(|key| doc.contains_key(key))
@@ -954,6 +996,18 @@ impl AppConfig {
         {
             return Err(invalid("Invalid watch settings"));
         }
+        // TOML integers are signed.
+        if self.flight.max_bytes == 0
+            || i64::try_from(self.flight.max_bytes).is_err()
+            || self.flight.retention_days == 0
+            || self
+                .flight
+                .denylist
+                .iter()
+                .any(|entry| entry.trim().is_empty() || looks_secret(entry))
+        {
+            return Err(invalid("Invalid flight recorder settings"));
+        }
         for (name, uplink) in &self.uplinks {
             if name.trim().is_empty()
                 || uplink.executable.trim().is_empty()
@@ -1060,7 +1114,7 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("AppConfig", 10)?;
+        let mut state = serializer.serialize_struct("AppConfig", 11)?;
         state.serialize_field("version", &self.version)?;
         state.serialize_field("providers", &self.providers)?;
         state.serialize_field("routing", &self.routing)?;
@@ -1071,6 +1125,7 @@ impl Serialize for AppConfig {
         state.serialize_field("screenshots", &self.screenshots)?;
         state.serialize_field("watch", &self.watch)?;
         state.serialize_field("uplinks", &self.uplinks)?;
+        state.serialize_field("flight", &self.flight)?;
         state.end()
     }
 }
